@@ -39,6 +39,7 @@ cp /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers "$BACKUP_DIR/" 2
 cp /etc/login.defs /etc/default/useradd /etc/sysctl.conf /etc/hosts "$BACKUP_DIR/" 2>/dev/null
 cp -r /etc/ssh "$BACKUP_DIR/" 2>/dev/null
 cp -r /etc/apt "$BACKUP_DIR/" 2>/dev/null
+[[ -d /etc/security ]] && cp -r /etc/security "$BACKUP_DIR/" 2>/dev/null
 
 # ------------------------------------------------------------------------------
 # 2. FIREWALL (UFW) & NETWORK SECURITY
@@ -112,7 +113,7 @@ EOF
 sysctl -p >/dev/null 2>&1
 
 # ------------------------------------------------------------------------------
-# 5. PASSWORD EXPIRY PROCESSES & PAM HARDENING
+# 5. PASSWORD EXPIRY PROCESSES, PAM HARDENING & ACCOUNT LOCKOUT
 # ------------------------------------------------------------------------------
 echo "[+] Configuring password expiry policies in /etc/login.defs..."
 
@@ -172,15 +173,36 @@ elif grep -q "pam_cracklib.so" /etc/pam.d/common-password; then
     sed -i 's/pam_cracklib.so.*/pam_cracklib.so retry=3 minlen=10 difok=3 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1 reject_username enforce_for_root/' /etc/pam.d/common-password
 fi
 
-# Configure Account Lockout safely
-if find /lib /usr/lib -name "pam_tally2.so" 2>/dev/null | grep -q "pam_tally2.so"; then
-    if ! grep -q "pam_tally2.so" /etc/pam.d/common-auth; then
-        echo "auth required pam_tally2.so deny=5 onerr=fail unlock_time=1800" >> /etc/pam.d/common-auth
-    fi
-elif find /lib /usr/lib -name "pam_faillock.so" 2>/dev/null | grep -q "pam_faillock.so"; then
+# --- Account Lockout Policy (pam_faillock / pam_tally2) ---
+echo "[+] Configuring account lockout policy..."
+
+# Method A: Modern Debian/Ubuntu (pam_faillock)
+if find /lib /usr/lib -name "pam_faillock.so" 2>/dev/null | grep -q "pam_faillock.so"; then
     if [[ -f /etc/security/faillock.conf ]]; then
-        sed -i 's/^# *deny =.*/deny = 5/' /etc/security/faillock.conf
-        sed -i 's/^# *unlock_time =.*/unlock_time = 1800/' /etc/security/faillock.conf
+        sed -i 's/^#* *deny *=.*/deny = 5/' /etc/security/faillock.conf
+        sed -i 's/^#* *fail_interval *=.*/fail_interval = 900/' /etc/security/faillock.conf
+        sed -i 's/^#* *unlock_time *=.*/unlock_time = 1800/' /etc/security/faillock.conf
+        grep -q "^even_deny_root" /etc/security/faillock.conf || echo "even_deny_root" >> /etc/security/faillock.conf
+        sed -i 's/^#* *root_unlock_time *=.*/root_unlock_time = 900/' /etc/security/faillock.conf
+    fi
+
+    if ! grep -q "pam_faillock.so" /etc/pam.d/common-auth; then
+        sed -i '/pam_unix.so/i auth required pam_faillock.so preauth silent deny=5 unlock_time=1800 fail_interval=900' /etc/pam.d/common-auth
+        sed -i '/pam_unix.so/a auth [default=die] pam_faillock.so authfail deny=5 unlock_time=1800 fail_interval=900' /etc/pam.d/common-auth
+    fi
+
+    if ! grep -q "pam_faillock.so" /etc/pam.d/common-account; then
+        sed -i '1s/^/account required pam_faillock.so\n/' /etc/pam.d/common-account
+    fi
+
+# Method B: Legacy Debian/Ubuntu (pam_tally2)
+elif find /lib /usr/lib -name "pam_tally2.so" 2>/dev/null | grep -q "pam_tally2.so"; then
+    if ! grep -q "pam_tally2.so" /etc/pam.d/common-auth; then
+        sed -i '/pam_unix.so/i auth required pam_tally2.so onerr=fail deny=5 unlock_time=1800 even_deny_root' /etc/pam.d/common-auth
+    fi
+
+    if ! grep -q "pam_tally2.so" /etc/pam.d/common-account; then
+        sed -i '1s/^/account required pam_tally2.so\n/' /etc/pam.d/common-account
     fi
 fi
 
@@ -425,15 +447,12 @@ find / -nouser -o -nogroup 2>/dev/null | grep -v -E "^(/proc|/sys|/dev)" >> "$RE
 # ------------------------------------------------------------------------------
 echo "[+] Configuring APT repositories and daily automatic updates..."
 
-# Ensure Ubuntu codename security and updates repos are present if using standard sources.list
 if [[ -f /etc/os-release ]]; then
     . /etc/os-release
     if [[ "$ID" == "ubuntu" && -n "$VERSION_CODENAME" && -f /etc/apt/sources.list ]]; then
-        # Uncomment any commented-out security or updates lines
         sed -i 's/^# *deb \(.*-security.*\)/deb \1/' /etc/apt/sources.list
         sed -i 's/^# *deb \(.*-updates.*\)/deb \1/' /etc/apt/sources.list
         
-        # Ensure security and updates pockets exist
         if ! grep -q "${VERSION_CODENAME}-security" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
             echo "deb http://security.ubuntu.com/ubuntu ${VERSION_CODENAME}-security main restricted universe multiverse" >> /etc/apt/sources.list
         fi
@@ -443,7 +462,6 @@ if [[ -f /etc/os-release ]]; then
     fi
 fi
 
-# Install and enable unattended-upgrades
 apt-get update >/dev/null 2>&1
 apt-get install -y unattended-upgrades apt-listchanges >/dev/null 2>&1
 
