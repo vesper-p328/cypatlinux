@@ -443,27 +443,72 @@ echo -e "\n--- Unowned Files (No User or No Group) ---" >> "$REPORT_FILE"
 find / -nouser -o -nogroup 2>/dev/null | grep -v -E "^(/proc|/sys|/dev)" >> "$REPORT_FILE"
 
 # ------------------------------------------------------------------------------
-# 13. CONFIGURE UPDATES & RUN FULL SYSTEM UPGRADE
+# 13. CONFIGURE UPDATES & RUN FULL SYSTEM UPGRADE (UBUNTU & DEBIAN 12 SAFE)
 # ------------------------------------------------------------------------------
 echo "[+] Configuring APT repositories and daily automatic updates..."
 
 if [[ -f /etc/os-release ]]; then
     . /etc/os-release
+
+    # --- UBUNTU CONFIGURATION ---
     if [[ "$ID" == "ubuntu" && -n "$VERSION_CODENAME" && -f /etc/apt/sources.list ]]; then
         sed -i 's/^# *deb \(.*-security.*\)/deb \1/' /etc/apt/sources.list
         sed -i 's/^# *deb \(.*-updates.*\)/deb \1/' /etc/apt/sources.list
-        
+
         if ! grep -q "${VERSION_CODENAME}-security" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
             echo "deb http://security.ubuntu.com/ubuntu ${VERSION_CODENAME}-security main restricted universe multiverse" >> /etc/apt/sources.list
         fi
         if ! grep -q "${VERSION_CODENAME}-updates" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
             echo "deb http://archive.ubuntu.com/ubuntu ${VERSION_CODENAME}-updates main restricted universe multiverse" >> /etc/apt/sources.list
         fi
+
+    # --- DEBIAN 12 (BOOKWORM) CONFIGURATION ---
+    elif [[ "$ID" == "debian" && "$VERSION_CODENAME" == "bookworm" ]]; then
+        echo "[+] Locking Debian 12 (bookworm) repositories and blocking Debian 13 (trixie)..."
+
+        # 1. Replace generic 'stable' with explicit 'bookworm' in sources
+        sed -i 's/\bstable\b/bookworm/g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null
+
+        # 2. Ensure bookworm main, updates, and security repos are present
+        if [[ -f /etc/apt/sources.list ]] && ! grep -q "bookworm-security" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+            cat << 'EOF' >> /etc/apt/sources.list
+deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware
+EOF
+        fi
+
+        # 3. Pin APT strictly to bookworm and block trixie (Debian 13)
+        cat << 'EOF' > /etc/apt/preferences.d/99-pin-debian12
+Package: *
+Pin: release n=bookworm*
+Pin-Priority: 990
+
+Package: *
+Pin: release n=trixie*
+Pin-Priority: -10
+EOF
     fi
 fi
 
 apt-get update >/dev/null 2>&1
 apt-get install -y unattended-upgrades apt-listchanges >/dev/null 2>&1
+
+# Enable all Debian 12 update origins (Security + Standard Updates + Point Releases)
+if [[ "$ID" == "debian" && "$VERSION_CODENAME" == "bookworm" ]]; then
+    cat << 'EOF' > /etc/apt/apt.conf.d/51unattended-upgrades-bookworm
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=bookworm,label=Debian";
+        "origin=Debian,codename=bookworm,label=Debian-Security";
+        "origin=Debian,codename=bookworm-security,label=Debian-Security";
+        "origin=Debian,codename=bookworm-updates";
+};
+Unattended-Upgrade::Package-Blacklist {
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+EOF
+fi
 
 cat << 'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
 APT::Periodic::Update-Package-Lists "1";
@@ -491,9 +536,3 @@ DEBIAN_FRONTEND=noninteractive apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 DEBIAN_FRONTEND=noninteractive apt-get autoremove -y
 DEBIAN_FRONTEND=noninteractive apt-get autoclean -y
-
-echo "=============================================================================="
-echo "[+] HARDENING COMPLETE!"
-echo "[!] 1. Review Prohibited Files: less $PROHIBITED_FILE"
-echo "[!] 2. Review System Audit:     less $REPORT_FILE"
-echo "=============================================================================="
