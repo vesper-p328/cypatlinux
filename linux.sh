@@ -1,140 +1,106 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# CyberPatriot Automated Linux Hardening & Auditing Script (Ubuntu/Debian)
-# File: linux.sh
+# linux.sh - CyberPatriot Modular Linux Hardening & Audit Script (Ubuntu/Debian/Mint)
+# ==============================================================================
+# SAFETY FIRST:
+#   1. Read the Competition README completely before running any module.
+#   2. Answer Forensics Questions BEFORE deleting files, users, or logs.
+#   3. Run Module 1 (Backup & Audit) first and review /root/linux_audit_report.txt.
 # ==============================================================================
 
-# Ensure script is run as root
+set -uo pipefail
+
+# --- Must be run as root ---
 if [[ \$EUID -ne 0 ]]; then
-   echo "[-] ERROR: This script must be run as root (use sudo ./linux.sh)" 
-   exit 1
+    echo "ERROR: Run this script as root (sudo \$0)."
+    exit 1
 fi
 
-# Set up directories and logging
-BACKUP_DIR="/root/cypat_backups_\$(date +%F_%H-%M-%S)"
-REPORT_FILE="/root/cypat_audit_report.txt"
-PROHIBITED_FILE="/root/cypat_prohibited_files.txt"
-mkdir -p "\$BACKUP_DIR"
-touch "$REPORT_FILE" "$PROHIBITED_FILE"
+# --- Global Variables & Colors ---
+TIMESTAMP="\$(date +%Y%m%d_%H%M%S)"
+BACKUP_DIR="/root/linux_backup_\${TIMESTAMP}"
+AUDIT_LOG="/root/linux_audit_report.txt"
+ACTION_LOG="/root/linux_actions_\${TIMESTAMP}.log"
 
-echo "[+] Starting CyberPatriot Hardening Script (linux.sh)..."
-echo "[+] Backups will be stored in: \$BACKUP_DIR"
-echo "[+] Audit report will be saved to: \$REPORT_FILE"
-echo "[+] Prohibited files list will be saved to: \$PROHIBITED_FILE"
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
 
-echo "==============================================================================" > "\$REPORT_FILE"
-echo "                    CYBERPATRIOT SYSTEM AUDIT REPORT                          " >> "\$REPORT_FILE"
-echo "==============================================================================" >> "\$REPORT_FILE"
+log_info()  { echo -e "${CYAN}[INFO]${NC} $1" \vert{} tee -a "$ACTION_LOG"; }
+log_ok()    { echo -e "${GREEN}[OK]${NC} $1" \vert{} tee -a "$ACTION_LOG"; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1" \vert{} tee -a "$ACTION_LOG"; }
+log_err()   { echo -e "${RED}[ERR]${NC} $1" \vert{} tee -a "$ACTION_LOG"; }
 
-echo "==============================================================================" > "\$PROHIBITED_FILE"
-echo "                 CYBERPATRIOT PROHIBITED FILES SCANNER                        " >> "\$PROHIBITED_FILE"
-echo "==============================================================================" >> "\$PROHIBITED_FILE"
+confirm() {
+    local prompt="\${1:-Proceed?}"
+    read -r -p "\$prompt [y/N]: " reply
+    [[ "$reply" =~ ^[Yy]$ ]]
+}
 
-# ------------------------------------------------------------------------------
-# 1. BACKUP CRITICAL FILES
-# ------------------------------------------------------------------------------
-echo "[+] Backing up critical configuration files..."
-cp -r /etc/pam.d "\$BACKUP_DIR/" 2>/dev/null
-cp /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers "\$BACKUP_DIR/" 2>/dev/null
-cp /etc/login.defs /etc/default/useradd /etc/sysctl.conf /etc/hosts "\$BACKUP_DIR/" 2>/dev/null
-cp -r /etc/ssh "\$BACKUP_DIR/" 2>/dev/null
-cp -r /etc/apt "\$BACKUP_DIR/" 2>/dev/null
-[[ -d /etc/security ]] && cp -r /etc/security "\$BACKUP_DIR/" 2>/dev/null
+# ==============================================================================
+# MODULE 1: Backups & Non-Destructive System Audit
+# ==============================================================================
+mod_backup_and_audit() {
+    log_info "Creating configuration backup in \$BACKUP_DIR..."
+    mkdir -p "\$BACKUP_DIR"
+    cp -a /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/login.defs \
+          /etc/sudoers /etc/sudoers.d /etc/pam.d /etc/security /etc/sysctl.conf \
+          /etc/sysctl.d /etc/crontab /etc/apt/sources.list "\$BACKUP_DIR/" 2>/dev/null || true
+    [[ -d /etc/ssh ]] && cp -a /etc/ssh "\$BACKUP_DIR/" 2>/dev/null || true
+    chmod 700 "\$BACKUP_DIR"
+    log_ok "Backups saved to \$BACKUP_DIR"
 
-# ------------------------------------------------------------------------------
-# 2. FIREWALL (UFW) & NETWORK SECURITY
-# ------------------------------------------------------------------------------
-echo "[+] Configuring Uncomplicated Firewall (UFW)..."
-apt-get install -y ufw >/dev/null 2>&1
-ufw default deny incoming
-ufw default allow outgoing
-ufw logging on
-ufw logging high
-ufw --force enable
+    log_info "Generating full system audit report at \$AUDIT_LOG..."
+    {
+        echo "========================================================"
+        echo " LINUX SYSTEM AUDIT REPORT - \$(date)"
+        echo "========================================================"
 
-echo -e "\n--- /etc/hosts Contents ---" >> "\$REPORT_FILE"
-cat /etc/hosts >> "\$REPORT_FILE"
+        echo -e "\n--- [1] OS & KERNEL ---"
+        lsb_release -a 2>/dev/null || cat /etc/os-release
+        uname -a
 
-# ------------------------------------------------------------------------------
-# 3. FILE PERMISSIONS & OWNERSHIP
-# ------------------------------------------------------------------------------
-echo "[+] Securing critical system file permissions..."
-chown root:root /etc/passwd /etc/group /etc/sudoers /etc/sysctl.conf
-chmod 644 /etc/passwd /etc/group /etc/sysctl.conf
-chmod 440 /etc/sudoers
-chmod 750 /etc/sudoers.d
+        echo -e "\n--- [2] HUMAN USERS (UID >= 1000) & LOGIN SHELLS ---"
+        awk -F: '\$3 >= 1000 && \$1 != "nobody" {print \$1 " (UID:" \$3 ", GID:" \$4 ", Shell:" \$7 ")"}' /etc/passwd
 
-chown root:shadow /etc/shadow /etc/gshadow
-chmod 640 /etc/shadow /etc/gshadow
+        echo -e "\n--- [3] NON-ROOT UID 0 ACCOUNTS (CRITICAL!) ---"
+        awk -F: '\$3 == 0 && \$1 != "root" {print \$0}' /etc/passwd
 
-# Secure cron directories
-chown -R root:root /etc/crontab /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.d 2>/dev/null
-chmod -R go-rwx /etc/crontab /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.d 2>/dev/null
+        echo -e "\n--- [4] ACCOUNTS WITH EMPTY PASSWORDS (CRITICAL!) ---"
+        awk -F: '(\$2 == "" || \$2 == "!") {print \$1 " -> " \$2}' /etc/shadow
 
-# Disable core dumps
-grep -q "^\* hard core 0" /etc/security/limits.conf || echo "* hard core 0" >> /etc/security/limits.conf
+        echo -e "\n--- [5] SUDO & ADMIN GROUP MEMBERS ---"
+        getent group sudo admin wheel adm 2>/dev/null
 
-# ------------------------------------------------------------------------------
-# 4. KERNEL HARDENING (/etc/sysctl.conf)
-# ------------------------------------------------------------------------------
-echo "[+] Applying kernel hardening parameters (sysctl)..."
-cat << 'EOF' >> /etc/sysctl.conf
+        echo -e "\n--- [6] SUDOERS NOPASSWD / !AUTHENTICATE ENTRIES ---"
+        grep -rnE "NOPASSWD|!authenticate" /etc/sudoers /etc/sudoers.d/ 2>/dev/null
 
-# --- CyberPatriot Kernel Hardening ---
-fs.suid_dumpable = 0
-fs.protected_hardlinks = 1
-fs.protected_symlinks = 1
-kernel.randomize_va_space = 2
-kernel.dmesg_restrict = 1
-kernel.kptr_restrict = 2
-kernel.yama.ptrace_scope = 1
-net.ipv4.tcp_syncookies = 1
-net.ipv4.ip_forward = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
-net.ipv4.conf.all.accept_source_route = 0
-net.ipv4.conf.default.accept_source_route = 0
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv4.conf.all.secure_redirects = 0
-net.ipv4.conf.default.secure_redirects = 0
-net.ipv4.conf.all.log_martians = 1
-net.ipv4.conf.default.log_martians = 1
-net.ipv4.icmp_echo_ignore_broadcasts = 1
-net.ipv4.icmp_ignore_bogus_error_responses = 1
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
-net.ipv6.conf.all.accept_redirects = 0
-net.ipv6.conf.default.accept_redirects = 0
-net.ipv6.conf.all.accept_source_route = 0
-net.ipv6.conf.default.accept_source_route = 0
-EOF
+        echo -e "\n--- [7] LISTENING NETWORK PORTS & PROCESSES ---"
+        ss -tulnp
 
-sysctl -p >/dev/null 2>&1
+        echo -e "\n--- [8] ENABLED SYSTEMD SERVICES ---"
+        systemctl list-unit-files --type=service --state=enabled --no-pager
 
-# ------------------------------------------------------------------------------
-# 5. PASSWORD EXPIRY PROCESSES, PAM HARDENING & ACCOUNT LOCKOUT
-# ------------------------------------------------------------------------------
-echo "[+] Configuring password expiry policies in /etc/login.defs..."
+        echo -e "\n--- [9] CRON JOBS & TIMERS ---"
+        cat /etc/crontab 2>/dev/null
+        ls -la /etc/cron.* /var/spool/cron/crontabs/ 2>/dev/null
+        for u in \$(cut -f1 -d: /etc/passwd); do
+            crontab -u "$u" -l 2>/dev/null \vert{} sed "s/^/[$u] /"
+        done
 
-# Ensure PASS_MAX_DAYS, PASS_MIN_DAYS, and PASS_WARN_AGE are set even if commented out or missing
-if grep -qE "^#?PASS_MAX_DAYS" /etc/login.defs; then
-    sed -i 's/^#*PASS_MAX_DAYS.*/PASS_MAX_DAYS\t90/' /etc/login.defs
-else
-    echo -e "PASS_MAX_DAYS\t90" >> /etc/login.defs
-fi
+        echo -e "\n--- [10] WORLD-WRITABLE FILES IN /etc AND /usr ---"
+        find /etc /usr/local -xdev -type f -perm -0002 2>/dev/null
 
-if grep -qE "^#?PASS_MIN_DAYS" /etc/login.defs; then
-    sed -i 's/^#*PASS_MIN_DAYS.*/PASS_MIN_DAYS\t10/' /etc/login.defs
-else
-    echo -e "PASS_MIN_DAYS\t10" >> /etc/login.defs
-fi
+        echo -e "\n--- [11] UNUSUAL SUID / SGID BINARIES ---"
+        find / -xdev \(-perm -4000 -o -perm -2000\) -type f 2>/dev/null
 
-if grep -qE "^#?PASS_WARN_AGE" /etc/login.defs; then
-    sed -i 's/^#*PASS_WARN_AGE.*/PASS_WARN_AGE\t7/' /etc/login.defs
-else
-    echo -e "PASS_WARN_AGE\t7" >> /etc/login.defs
-fi
+        echo -e "\n--- [12] UNAUTHORIZED MEDIA FILES IN /home ---"
+        find /home -type f \( -iname "*.mp3" -o -iname "*.mp4" -o -iname "*.wav" \ -o -iname "*.flac" -o -iname "*.avi" -o -iname "*.mkv" -o -iname "*.mov" \ -o -iname "*.ogg" -o -iname "*.m4a" -o -iname "*.aac" \) 2>/dev/null
 
-sed -i 's/^#*FAILLOG_ENAB.*/FAILLOG_ENAB\tyes/' /etc/login.defs
-sed -i 's/^#*LOG_UNKFAIL_ENAB.*/LOG_UNKFAIL_ENAB\tyes/' /etc/login.defs
+        echo -e "\n--- [13] SUSPICIOUS / HACKING TOOLS DETECTED ---"
+        dpkg -l | grep -iE "nmap|zenmap|hydra|john|ophcrack|wireshark|netcat|ncat|nikto|aircrack|kismet|medusa|hashcat|metasploit|sqlmap|ettercap|yersinia|dsniff|hping|minetest|freeciv|aisleriot|telnetd|rsh-server|tftpd|x11vnc|tightvnc|realvnc|samba|vsftpd|pure-ftpd|proftpd|apache2|nginx|mysql|openssh-server" || true
+
+        echo -e "\n--- [14] /etc/hosts CHECK ---"
+        cat /
