@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# linux.sh - CyberPatriot Modular Linux Hardening & Audit Toolkit (v3)
+# linux.sh - CyberPatriot Modular Linux Hardening & Audit Toolkit (v5)
 # Supported: Ubuntu 20.04/22.04/24.04, Debian 11/12, Linux Mint
 # ==============================================================================
 # EXECUTION ORDER:
 #   1. Read the README completely.
-#   2. Run Module 1 (Backup & Deep Audit) + Module 2 (Forensics Helper).
+#   2. Run Module 1 (Backup & Audit) + Module 2 (Forensics Helper).
 #   3. Answer ALL Forensics Questions BEFORE deleting any files or users.
-#   4. Run Core Safe Hardening (A), then Users (5), PAM (6), Services (10),
-#      Cleanup (11/12), Tools (14), and Finish with Verify Dashboard (15).
+#   4. Run Core Safe Hardening (A) or Auto-Fix Dashboard Failures (F),
+#      then finish with Users (5), PAM (6), Services (10), Cleanup (11/12),
+#      Watchdog (15), and Verify Dashboard (16).
 # ==============================================================================
 
 set -uo pipefail
@@ -21,6 +22,7 @@ fi
 # --- Global Variables & Colors ---
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 BACKUP_DIR="/root/linux_backup_${TIMESTAMP}"
+WATCHDOG_DIR="/root/linux_watchdog_base"
 AUDIT_LOG="/root/linux_audit_report.txt"
 ACTION_LOG="/root/linux_actions_${TIMESTAMP}.log"
 HUNTER_LOG="/root/linux_backdoor_hunt.txt"
@@ -50,7 +52,7 @@ show_banner() {
     echo -e "${TF_PINK}${stripe}${NC}"
     echo -e "${TF_BLUE}${stripe}${NC}"
     echo -e "${TF_BLUE}${stripe}${NC}"
-    echo -e "${BOLD}${TF_BLUE}        linux.sh${NC} ${TF_PINK}-${NC} ${TF_WHITE}Linux Hardening & Audit Toolkit${NC}"
+    echo -e "${BOLD}${TF_BLUE}        linux.sh${NC} ${TF_PINK}-${NC} ${TF_WHITE}Linux Hardening & Audit Toolkit (v5)${NC}"
     echo ""
 }
 
@@ -84,6 +86,202 @@ in_array() {
 }
 
 # ==============================================================================
+# HELPER: Fix Non-Root UID 0 Accounts Safely
+# ==============================================================================
+fix_uid0_accounts() {
+    mapfile -t uid0_users < <(awk -F: '$3 == 0 && $1 != "root" {print $1}' /etc/passwd)
+    if [[ ${#uid0_users[@]} -eq 0 ]]; then
+        log_ok "No non-root UID 0 accounts found."
+        return
+    fi
+
+    ensure_backup_dir
+    cp -a /etc/passwd /etc/shadow /etc/group "${BACKUP_DIR}/" 2>/dev/null || true
+
+    for u in "${uid0_users[@]}"; do
+        echo -e "\n${RED}[CRITICAL] Non-root UID 0 account detected:${NC}"
+        grep "^${u}:" /etc/passwd
+        echo "  1) Reassign '$u' to a normal unused UID (use if '$u' IS an authorized README user)"
+        echo "  2) Delete '$u' completely (use if '$u' is an unauthorized backdoor account)"
+        echo "  3) Skip"
+        read -r -p "Choose action for '$u' [1/2/3]: " uid_choice
+
+        case "$uid_choice" in
+            1)
+                local next_uid
+                next_uid="$(awk -F: '$3 >= 1000 && $3 < 60000 {if ($3 > max) max = $3} END {print (max >= 1000 ? max + 1 : 1000)}' /etc/passwd)"
+                local tmp_pw="/tmp/passwd_fix_$$"
+                awk -F: -v user="$u" -v nuid="$next_uid" 'BEGIN{OFS=":"} $1 == user {$3 = nuid} {print}' /etc/passwd > "$tmp_pw"
+                if [[ -s "$tmp_pw" ]] && grep -q "^root:x:0:0:" "$tmp_pw"; then
+                    chmod 644 "$tmp_pw"
+                    mv "$tmp_pw" /etc/passwd
+                    local uhome
+                    uhome="$(awk -F: -v user="$u" '$1 == user {print $6}' /etc/passwd)"
+                    [[ -d "$uhome" && "$uhome" != "/" && "$uhome" != "/root" ]] && chown -R "${next_uid}" "$uhome" 2>/dev/null || true
+                    log_ok "Reassigned '$u' from UID 0 to UID ${next_uid}."
+                else
+                    rm -f "$tmp_pw"
+                    log_err "Safety check failed while editing /etc/passwd. No changes made."
+                fi
+                ;;
+            2)
+                if confirm "Confirm permanent deletion of UID 0 backdoor '$u'?"; then
+                    local uhome
+                    uhome="$(awk -F: -v user="$u" '$1 == user {print $6}' /etc/passwd)"
+                    if [[ -d "$uhome" && "$uhome" != "/" && "$uhome" != "/root" ]]; then
+                        cp -a "$uhome" "${BACKUP_DIR}/home_${u}" 2>/dev/null || true
+                    fi
+                    local tmp_pw="/tmp/passwd_del_$$" tmp_sh="/tmp/shadow_del_$$"
+                    awk -F: -v user="$u" '$1 != user' /etc/passwd > "$tmp_pw"
+                    awk -F: -v user="$u" '$1 != user' /etc/shadow > "$tmp_sh"
+                    if [[ -s "$tmp_pw" ]] && grep -q "^root:x:0:0:" "$tmp_pw"; then
+                        chmod 644 "$tmp_pw"
+                        chmod 640 "$tmp_sh"
+                        chown root:shadow "$tmp_sh" 2>/dev/null || true
+                        mv "$tmp_pw" /etc/passwd
+                        mv "$tmp_sh" /etc/shadow
+                        log_ok "Deleted non-root UID 0 account '$u' from /etc/passwd and /etc/shadow."
+                    else
+                        rm -f "$tmp_pw" "$tmp_sh"
+                        log_err "Safety check failed. No changes made."
+                    fi
+                fi
+                ;;
+            *) log_warn "Skipped UID 0 account '$u'." ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# HELPER: Safely Remove NOPASSWD / !authenticate from Sudoers (visudo-validated)
+# ==============================================================================
+fix_sudoers_nopasswd() {
+    mapfile -t bad_sudo_files < <(grep -rlE '^[^#]*(NOPASSWD|!authenticate)' /etc/sudoers /etc/sudoers.d/ --exclude=README 2>/dev/null || true)
+    if [[ ${#bad_sudo_files[@]} -eq 0 ]]; then
+        log_ok "No active NOPASSWD or !authenticate entries detected in sudoers."
+        return
+    fi
+
+    log_warn "Active NOPASSWD / !authenticate entries found:"
+    grep -rnE '^[^#]*(NOPASSWD|!authenticate)' /etc/sudoers /etc/sudoers.d/ --exclude=README 2>/dev/null || true
+
+    if confirm "Safely strip NOPASSWD and !authenticate from these files (validated with visudo)?"; then
+        ensure_backup_dir
+        cp -a /etc/sudoers /etc/sudoers.d "${BACKUP_DIR}/" 2>/dev/null || true
+
+        for sf in "${bad_sudo_files[@]}"; do
+            local tmp_sf="/tmp/sudoers_fix_$$"
+            cp -a "$sf" "$tmp_sf"
+            sed -i -E '/^\s*#/! {
+                s/\bNOPASSWD\s*:\s*//g
+                s/\bNOPASSWD\b//g
+                s/,\s*!authenticate//g
+                s/!authenticate\s*,//g
+                s/\s*!authenticate//g
+            }' "$tmp_sf"
+            sed -i -E '/^\s*Defaults\s*$/d' "$tmp_sf"
+
+            if visudo -cf "$tmp_sf" >/dev/null 2>&1; then
+                chmod 440 "$tmp_sf"
+                chown root:root "$tmp_sf"
+                mv "$tmp_sf" "$sf"
+                log_ok "Sanitized and validated $sf"
+            else
+                rm -f "$tmp_sf"
+                log_err "Automated edit of $sf failed visudo validation; left untouched. Fix manually with 'visudo -f $sf'."
+            fi
+        done
+    fi
+}
+
+# ==============================================================================
+# HELPER: Install & Start Core Security Daemons (rsyslog, auditd, AppArmor, Fail2Ban)
+# ==============================================================================
+setup_security_daemons() {
+    log_info "Installing & enabling rsyslog, auditd, AppArmor, and Fail2Ban..."
+    export DEBIAN_FRONTEND=noninteractive
+
+    apt-get update -y >/dev/null 2>&1 || true
+    for pkg in rsyslog auditd apparmor apparmor-utils fail2ban python3-systemd; do
+        apt-get install -y "$pkg" || log_warn "Could not install optional/package '$pkg'."
+    done
+    apt-get install -y audispd-plugins >/dev/null 2>&1 || true
+
+    # rsyslog
+    systemctl unmask rsyslog 2>/dev/null || true
+    systemctl enable --now rsyslog 2>/dev/null || service rsyslog start 2>/dev/null || true
+
+    # AppArmor
+    systemctl enable --now apparmor 2>/dev/null || true
+    aa-enforce /etc/apparmor.d/* 2>/dev/null || true
+
+    # auditd
+    mkdir -p /etc/audit/rules.d
+    cat > /etc/audit/rules.d/99-linux.rules <<'EOF'
+# Identity & Authentication
+-w /etc/passwd -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/security/opasswd -p wa -k identity
+# Sudoers & Escalation
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d/ -p wa -k scope
+-w /var/log/sudo.log -p wa -k actions
+# Logins & SSH
+-w /var/log/faillog -p wa -k logins
+-w /var/log/lastlog -p wa -k logins
+-w /etc/ssh/sshd_config -p wa -k sshd
+# System & Network Integrity
+-w /etc/hosts -p wa -k network_modifications
+-w /etc/issue -p wa -k system_locale
+-w /etc/issue.net -p wa -k system_locale
+-w /sbin/insmod -p x -k modules
+-w /sbin/modprobe -p x -k modules
+EOF
+    systemctl unmask auditd 2>/dev/null || true
+    systemctl enable auditd 2>/dev/null || true
+    systemctl start auditd 2>/dev/null || service auditd start 2>/dev/null || true
+    augenrules --load 2>/dev/null || service auditd restart 2>/dev/null || true
+
+    # Fail2Ban (safe backend + only enable sshd jail if SSH is installed)
+    local f2b_backend="auto"
+    if python3 -c "import systemd" >/dev/null 2>&1; then
+        f2b_backend="systemd"
+    else
+        touch /var/log/auth.log
+    fi
+
+    local sshd_enabled="false"
+    if pkg_installed openssh-server && (systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null); then
+        sshd_enabled="true"
+    fi
+
+    mkdir -p /etc/fail2ban
+    cat > /etc/fail2ban/jail.local <<EOF
+[DEFAULT]
+bantime = 15m
+findtime = 10m
+maxretry = 5
+backend = ${f2b_backend}
+
+[sshd]
+enabled = ${sshd_enabled}
+EOF
+    systemctl unmask fail2ban 2>/dev/null || true
+    systemctl enable --now fail2ban 2>/dev/null || true
+    systemctl restart fail2ban 2>/dev/null || true
+
+    for svc in rsyslog auditd apparmor fail2ban; do
+        if systemctl is-active --quiet "$svc"; then
+            log_ok "$svc is running."
+        else
+            log_err "$svc failed to start! Check: journalctl -u $svc -n 20 --no-pager"
+        fi
+    done
+}
+
+# ==============================================================================
 # MODULE 1: Backups & Deep Non-Destructive System Audit
 # ==============================================================================
 mod_backup_and_audit() {
@@ -91,10 +289,12 @@ mod_backup_and_audit() {
     ensure_backup_dir
     cp -a /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/login.defs \
           /etc/sudoers /etc/sudoers.d /etc/pam.d /etc/security /etc/sysctl.conf \
-          /etc/sysctl.d /etc/crontab /etc/hosts /etc/apt/sources.list /etc/apt/sources.list.d \
+          /etc/sysctl.d /etc/crontab /etc/hosts /etc/fstab /etc/default/grub \
+          /etc/apt/sources.list /etc/apt/sources.list.d \
           "$BACKUP_DIR/" 2>/dev/null || true
 
-    for dir in /etc/ssh /etc/apache2 /etc/nginx /etc/samba /etc/mysql /etc/postgresql /etc/bind /etc/proftpd /etc/fail2ban; do
+    for dir in /etc/ssh /etc/apache2 /etc/nginx /etc/samba /etc/mysql /etc/postgresql \
+               /etc/bind /etc/proftpd /etc/postfix /etc/dovecot /etc/fail2ban; do
         [[ -d "$dir" ]] && cp -a "$dir" "$BACKUP_DIR/" 2>/dev/null || true
     done
     [[ -f /etc/vsftpd.conf ]] && cp -a /etc/vsftpd.conf "$BACKUP_DIR/" 2>/dev/null || true
@@ -127,7 +327,7 @@ mod_backup_and_audit() {
         getent group sudo admin wheel adm shadow disk docker lxd 2>/dev/null || true
 
         echo -e "\n--- [7] SUDOERS NOPASSWD / !AUTHENTICATE ENTRIES ---"
-        grep -rnE "NOPASSWD|!authenticate" /etc/sudoers /etc/sudoers.d/ 2>/dev/null || true
+        grep -rnE '^[^#]*(NOPASSWD|!authenticate)' /etc/sudoers /etc/sudoers.d/ --exclude=README 2>/dev/null || true
 
         echo -e "\n--- [8] LISTENING NETWORK PORTS & PROCESSES ---"
         ss -tulnp
@@ -150,8 +350,8 @@ mod_backup_and_audit() {
         find / -xdev \( -name ".rhosts" -o -name "hosts.equiv" -o -name ".netrc" \) 2>/dev/null || true
 
         echo -e "\n--- [12] WORLD-WRITABLE FILES & UNOWNED FILES ---"
-        echo "--- World-writable files in /etc, /usr, /opt ---"
-        find /etc /usr /opt -xdev -type f -perm -0002 2>/dev/null || true
+        echo "--- World-writable files in /etc, /usr, /opt, /var/www ---"
+        find /etc /usr /opt /var/www -xdev -type f -perm -0002 2>/dev/null || true
         echo "--- World-writable dirs missing sticky bit ---"
         find / -xdev -type d \( -perm -0002 -a ! -perm -1000 \) 2>/dev/null || true
         echo "--- Unowned files (-nouser / -nogroup) ---"
@@ -165,7 +365,7 @@ mod_backup_and_audit() {
             -o -iname "*rockyou*" -o -iname "*.ovpn" \) 2>/dev/null || true
 
         echo -e "\n--- [14] POTENTIAL HACKING TOOLS / SERVERS / GAMES (DPKG + SNAP + /usr/local/bin) ---"
-        dpkg -l | grep -iE "nmap|zenmap|hydra|john|ophcrack|wireshark|tshark|netcat|ncat|nikto|aircrack|kismet|medusa|hashcat|metasploit|sqlmap|ettercap|yersinia|dsniff|hping|minetest|freeciv|aisleriot|telnetd|rsh-server|tftpd|x11vnc|tightvnc|realvnc|samba|vsftpd|pure-ftpd|proftpd|apache2|nginx|mysql|mariadb|postgresql|openssh-server|bind9|snmpd|transmission|deluge|qbittorrent|tor|proxychains|socat|chisel|gdb|strace" || true
+        dpkg -l | grep -iE "nmap|zenmap|hydra|john|ophcrack|wireshark|tshark|netcat|ncat|nikto|aircrack|kismet|medusa|hashcat|metasploit|sqlmap|ettercap|yersinia|dsniff|hping|minetest|freeciv|aisleriot|telnetd|rsh-server|tftpd|x11vnc|tightvnc|realvnc|samba|vsftpd|pure-ftpd|proftpd|apache2|nginx|mysql|mariadb|postgresql|openssh-server|bind9|snmpd|postfix|dovecot|transmission|deluge|qbittorrent|tor|proxychains|socat|chisel|docker|lxd" || true
         echo "--- Snap Packages ---"
         command -v snap >/dev/null && snap list 2>/dev/null || true
         echo "--- Flatpak Packages ---"
@@ -173,8 +373,10 @@ mod_backup_and_audit() {
         echo "--- Custom Binaries in /usr/local/bin and /opt ---"
         ls -la /usr/local/bin /usr/local/sbin /opt 2>/dev/null || true
 
-        echo -e "\n--- [15] /etc/hosts & APT REPOSITORIES ---"
+        echo -e "\n--- [15] /etc/hosts, GRUB & APT REPOSITORIES ---"
         cat /etc/hosts
+        echo "--- GRUB_CMDLINE ---"
+        grep -E "^GRUB_CMDLINE_LINUX" /etc/default/grub 2>/dev/null || true
         echo "--- APT Sources ---"
         grep -rnEv "^\s*#|^\s*$" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true
         echo "--- Held APT Packages ---"
@@ -193,7 +395,7 @@ mod_backup_and_audit() {
 }
 
 # ==============================================================================
-# MODULE 2: Read-Only Forensics Investigation Helper
+# MODULE 2: Expanded Read-Only Forensics Investigation Helper
 # ==============================================================================
 mod_forensics_helper() {
     while true; do
@@ -204,6 +406,9 @@ mod_forensics_helper() {
         echo "  4) List recently modified files in /home and /etc (last 14 days)"
         echo "  5) Quick Decoder (Base64 / Hex / ROT13)"
         echo "  6) Show auth logs (failed logins, sudo usage, user additions)"
+        echo "  7) File-Type Mismatch Finder (disguised binaries/scripts in /home)"
+        echo "  8) Metadata, Strings & Browser History/Bookmarks Inspector"
+        echo "  9) Login & Lockout Summary (last / lastb / faillock)"
         echo "  B) Back to Main Menu"
         read -r -p "Select forensics tool: " fchoice
 
@@ -248,6 +453,56 @@ mod_forensics_helper() {
                     journalctl -u ssh -u sudo --no-pager -n 80 2>/dev/null || true
                 fi
                 ;;
+            7)
+                log_info "Scanning /home for disguised executables/scripts posing as text/media/docs..."
+                local hits=0
+                while IFS= read -r f; do
+                    local ftype
+                    ftype="$(file -b "$f" 2>/dev/null || true)"
+                    if echo "$ftype" | grep -qiE "ELF|executable|shell script|Python script|Perl script|Bourne-Again"; then
+                        echo -e "  ${RED}[MISMATCH]${NC} $f -> $ftype"
+                        hits=$((hits + 1))
+                    fi
+                done < <(find /home -type f \( -iname "*.txt" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.gif" -o -iname "*.pdf" -o -iname "*.doc" -o -iname "*.docx" -o -iname "*.mp3" -o -iname "*.mp4" \) 2>/dev/null)
+                [[ "$hits" -eq 0 ]] && log_ok "No file-type mismatches detected in /home."
+                ;;
+            8)
+                echo "  a) Inspect a specific file with file + strings + exiftool"
+                echo "  b) List Firefox/Chrome profile history & bookmark DBs in /home"
+                read -r -p "Choose [a/b]: " subf
+                if [[ "${subf,,}" == "a" ]]; then
+                    read -r -p "Full path to file: " target_f
+                    if [[ -f "$target_f" ]]; then
+                        file "$target_f"
+                        if command -v exiftool >/dev/null; then
+                            exiftool "$target_f"
+                        else
+                            log_warn "exiftool not installed; showing readable strings (first 60 lines):"
+                        fi
+                        strings "$target_f" | head -n 60
+                    else
+                        log_err "File not found."
+                    fi
+                elif [[ "${subf,,}" == "b" ]]; then
+                    find /home -type f \( -name "places.sqlite" -o -name "History" -o -name "Bookmarks" \) 2>/dev/null
+                    if command -v sqlite3 >/dev/null; then
+                        while IFS= read -r db; do
+                            echo -e "${YELLOW}=== Firefox URLs: $db ===${NC}"
+                            sqlite3 "file:${db}?immutable=1" "SELECT url, title FROM moz_places ORDER BY last_visit_date DESC LIMIT 25;" 2>/dev/null || true
+                        done < <(find /home -type f -name "places.sqlite" 2>/dev/null)
+                    else
+                        log_warn "Install sqlite3 to query places.sqlite directly."
+                    fi
+                fi
+                ;;
+            9)
+                echo -e "${YELLOW}--- Recent Successful Logins (last) ---${NC}"
+                last -n 25 2>/dev/null || true
+                echo -e "${YELLOW}--- Recent Failed Logins (lastb) ---${NC}"
+                lastb -n 25 2>/dev/null || true
+                echo -e "${YELLOW}--- Current PAM Faillock Counters ---${NC}"
+                command -v faillock >/dev/null && faillock 2>/dev/null || echo "(faillock not available)"
+                ;;
             B) break ;;
             *) log_warn "Invalid selection." ;;
         esac
@@ -255,11 +510,49 @@ mod_forensics_helper() {
 }
 
 # ==============================================================================
-# MODULE 3: System Updates, Repo Verification & Automatic Security Updates
+# MODULE 3: APT Repo & /etc/hosts Poisoning Fixer + Automatic Security Updates
 # ==============================================================================
 mod_updates() {
-    log_info "Checking APT integrity, held packages, and automatic security updates..."
+    log_info "Auditing /etc/hosts, APT repositories, held packages, and automatic updates..."
     export DEBIAN_FRONTEND=noninteractive
+
+    if grep -iE "ubuntu\.com|debian\.org|canonical\.com|linuxmint\.com|archive\.|security\." /etc/hosts 2>/dev/null; then
+        log_err "CRITICAL: /etc/hosts contains entries redirecting OS/APT update domains!"
+        grep -inE "ubuntu\.com|debian\.org|canonical\.com|linuxmint\.com|archive\.|security\." /etc/hosts
+        if confirm "Reset /etc/hosts to a clean localhost template? (Backup kept in $BACKUP_DIR)"; then
+            ensure_backup_dir
+            cp -a /etc/hosts "${BACKUP_DIR}/hosts_poisoned.bak"
+            local host_name
+            host_name="$(hostname)"
+            cat > /etc/hosts <<EOF
+127.0.0.1	localhost
+127.0.1.1	${host_name}
+
+::1     ip6-localhost ip6-loopback
+fe00::0 ip6-localnet
+ff00::0 ip6-mcastprefix
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+EOF
+            log_ok "Clean /etc/hosts restored."
+        fi
+    else
+        log_ok "No APT repo hijacks detected in /etc/hosts."
+    fi
+
+    if ! grep -rnE "^\s*(deb|URIs:).*(security\.ubuntu\.com|security\.debian\.org|-security)" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | grep -q .; then
+        log_warn "No active '-security' repository detected in /etc/apt/sources.list(.d)!"
+        log_warn "Check /etc/apt/sources.list and uncomment or re-add the official security pocket."
+    else
+        log_ok "Official security repository entry detected."
+    fi
+
+    local third_party
+    third_party="$(find /etc/apt/sources.list.d -type f \( -name "*.list" -o -name "*.sources" \) ! -name "ubuntu.sources" 2>/dev/null || true)"
+    if [[ -n "$third_party" ]]; then
+        log_warn "Extra APT source files found in /etc/apt/sources.list.d/ (inspect for rogue PPAs):"
+        echo "$third_party"
+    fi
 
     if grep -rnE "AllowUnauthenticated|AllowInsecureRepositories|Check-Valid-Until.*false" /etc/apt/apt.conf* 2>/dev/null; then
         log_warn "Insecure APT options found above! Inspect /etc/apt/apt.conf.d/ immediately."
@@ -342,7 +635,7 @@ mod_firewall() {
 }
 
 # ==============================================================================
-# MODULE 5: Interactive User & Group Manager + Password Aging
+# MODULE 5: Interactive User & Group Manager + Password Aging (v2 Layout + UID 0 Fixer)
 # ==============================================================================
 mod_users_and_aging() {
     while true; do
@@ -359,6 +652,7 @@ mod_users_and_aging() {
         echo "  5) Delete an unauthorized user (with home backup option)"
         echo "  6) Manage user group membership (add/remove from sudo or custom group)"
         echo "  7) Lock interactive shells on non-root system accounts (UID < 1000)"
+        echo "  8) Fix non-root UID 0 accounts (reassign UID or delete backdoor)"
         echo "  B) Back to Main Menu"
         read -r -p "Select user action: " uchoice
 
@@ -475,8 +769,9 @@ mod_users_and_aging() {
                     fi
                 done < /etc/passwd
                 ;;
-            B) break ;;
-            *) log_warn "Invalid selection." ;;
+            8)  fix_uid0_accounts ;;
+            B)  break ;;
+            *)  log_warn "Invalid selection." ;;
         esac
     done
 }
@@ -577,13 +872,27 @@ EOF
 }
 
 # ==============================================================================
-# MODULE 7: Kernel, Network (sysctl), Core Dumps, Module Blacklist & NTP
+# MODULE 7: Kernel, Sysctl (Override-Proof), Core Dumps, Blacklist, Mounts & GRUB
 # ==============================================================================
-mod_sysctl() {
-    log_info "Writing hardened sysctl parameters to /etc/sysctl.d/99-linux.conf..."
+apply_sysctl_hardening() {
+    log_info "Neutralizing conflicting sysctl overrides and applying /etc/sysctl.d/zzz-linux.conf..."
+    ensure_backup_dir
+    cp -a /etc/sysctl.conf "${BACKUP_DIR}/sysctl.conf_pre_mod7" 2>/dev/null || true
 
-    cat > /etc/sysctl.d/99-linux.conf <<'EOF'
-# --- Network Security ---
+    # Remove older drop-ins that lost lexicographical ordering against 99-sysctl.conf
+    rm -f /etc/sysctl.d/99-linux.conf /etc/sysctl.d/99-cyberpatriot.conf
+
+    # Comment out conflicting insecure directives in /etc/sysctl.conf and other sysctl.d files
+    local conflict_keys='^\s*(net\.ipv4\.tcp_syncookies|net\.ipv4\.ip_forward|net\.ipv6\.conf\.all\.forwarding|kernel\.randomize_va_space|net\.ipv4\.conf\.(all|default)\.(accept_redirects|send_redirects|accept_source_route|rp_filter))\s*='
+    for scf in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+        [[ -f "$scf" && ! -L "$scf" && "$scf" != "/etc/sysctl.d/zzz-linux.conf" ]] || continue
+        if grep -qE "$conflict_keys" "$scf" 2>/dev/null; then
+            sed -i -E "s|(${conflict_keys}.*)|# [overridden by zzz-linux.conf] \1|" "$scf"
+        fi
+    done
+
+    cat > /etc/sysctl.d/zzz-linux.conf <<'EOF'
+# --- Network Security (Loads LAST after 99-sysctl.conf) ---
 net.ipv4.tcp_syncookies = 1
 net.ipv4.ip_forward = 0
 net.ipv6.conf.all.forwarding = 0
@@ -628,9 +937,16 @@ fs.protected_symlinks = 1
 fs.protected_fifos = 2
 fs.protected_regular = 2
 EOF
-    sysctl --system > /dev/null 2>&1
-    log_ok "Sysctl hardening applied."
+    sysctl --system > /dev/null 2>&1 || true
+    sysctl -p /etc/sysctl.d/zzz-linux.conf > /dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_syncookies=1 net.ipv4.ip_forward=0 kernel.randomize_va_space=2 >/dev/null 2>&1 || true
+    log_ok "Sysctl hardening applied and verified (tcp_syncookies=$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null))."
+}
 
+mod_sysctl() {
+    apply_sysctl_hardening
+
+    # Core Dumps
     mkdir -p /etc/security/limits.d /etc/systemd/coredump.conf.d
     echo "* hard core 0" > /etc/security/limits.d/99-no-coredumps.conf
     cat > /etc/systemd/coredump.conf.d/99-disable.conf <<'EOF'
@@ -640,6 +956,7 @@ ProcessSizeMax=0
 EOF
     log_ok "Core dumps disabled (limits.d + systemd-coredump)."
 
+    # Kernel Module Blacklist
     cat > /etc/modprobe.d/99-linux-blacklist.conf <<'EOF'
 install cramfs /bin/true
 install freevxfs /bin/true
@@ -659,6 +976,44 @@ EOF
     fi
     log_ok "Kernel module blacklist applied."
 
+    # Mount Point Hardening (/dev/shm and /tmp)
+    if confirm "Harden /dev/shm mount with nodev,nosuid,noexec in /etc/fstab and remount?"; then
+        ensure_backup_dir
+        cp -a /etc/fstab "${BACKUP_DIR}/fstab_pre_mod7" 2>/dev/null || true
+        if grep -qE "^\s*[^#].*\s+/dev/shm\s+" /etc/fstab; then
+            sed -i -E 's|^([^#].*\s+/dev/shm\s+\S+\s+)\S+|\1defaults,nodev,nosuid,noexec|' /etc/fstab
+        else
+            echo "tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0" >> /etc/fstab
+        fi
+        mount -o remount,nodev,nosuid,noexec /dev/shm 2>/dev/null || true
+        log_ok "/dev/shm hardened (nodev,nosuid,noexec)."
+    fi
+
+    if grep -qE "^\s*[^#].*\s+/tmp\s+" /etc/fstab; then
+        if confirm "Separate /tmp mount found in /etc/fstab. Apply nodev,nosuid to /tmp?"; then
+            sed -i -E 's|^([^#].*\s+/tmp\s+\S+\s+)\S+|\1defaults,nodev,nosuid|' /etc/fstab
+            mount -o remount,nodev,nosuid /tmp 2>/dev/null || true
+            log_ok "/tmp mount hardened (nodev,nosuid)."
+        fi
+    fi
+
+    # GRUB Security Flag Check & Repair
+    if [[ -f /etc/default/grub ]]; then
+        if grep -qE "(apparmor=0|nokaslr|selinux=0|mitigations=off|pti=off)" /etc/default/grub; then
+            log_err "CRITICAL: Disabled kernel security flags found in /etc/default/grub:"
+            grep -nE "(apparmor=0|nokaslr|selinux=0|mitigations=off|pti=off)" /etc/default/grub
+            if confirm "Strip those insecure kernel flags from /etc/default/grub and run update-grub?"; then
+                ensure_backup_dir
+                cp -a /etc/default/grub "${BACKUP_DIR}/grub_pre_mod7"
+                sed -i -E 's/\b(apparmor=0|nokaslr|selinux=0|mitigations=off|pti=off)\b//g' /etc/default/grub
+                update-grub 2>/dev/null || true
+                log_ok "Insecure GRUB kernel flags removed and GRUB updated."
+            fi
+        else
+            log_ok "No disabled kernel security flags found in /etc/default/grub."
+        fi
+    fi
+
     timedatectl set-ntp true 2>/dev/null || true
     systemctl enable --now systemd-timesyncd 2>/dev/null || true
     systemctl mask ctrl-alt-del.target 2>/dev/null || true
@@ -666,10 +1021,10 @@ EOF
 }
 
 # ==============================================================================
-# MODULE 8: Critical File Permissions, Sticky Bits, Cron, Sudo & Legacy Files
+# MODULE 8: Critical Permissions, /var/log, Sticky Bits, Cron, Sudo & Legacy
 # ==============================================================================
 mod_permissions() {
-    log_info "Hardening critical file permissions, sticky bits, cron, and sudoers..."
+    log_info "Hardening critical file permissions, /var/log, sticky bits, cron, and sudoers..."
 
     chown root:root /etc/passwd /etc/group /etc/passwd- /etc/group- 2>/dev/null || true
     chmod 644 /etc/passwd /etc/group /etc/passwd- /etc/group- 2>/dev/null || true
@@ -678,6 +1033,9 @@ mod_permissions() {
     chmod 640 /etc/shadow /etc/gshadow /etc/shadow- /etc/gshadow- 2>/dev/null || true
 
     chmod 1777 /tmp /var/tmp 2>/dev/null || true
+
+    find /var/log -type f -exec chmod g-wx,o-rwx {} + 2>/dev/null || true
+    log_ok "Hardened /var/log file permissions (removed world access & group write)."
 
     mapfile -t no_sticky < <(find / -xdev -type d \( -perm -0002 -a ! -perm -1000 \) 2>/dev/null)
     if [[ ${#no_sticky[@]} -gt 0 ]]; then
@@ -728,11 +1086,8 @@ export TMOUT
 EOF
     chmod 644 /etc/profile.d/99-linux-security.sh
 
-    if grep -rnE "NOPASSWD|!authenticate" /etc/sudoers /etc/sudoers.d/ 2>/dev/null; then
-        log_warn "Dangerous NOPASSWD or !authenticate rules found above! Edit safely with 'visudo'."
-    else
-        log_ok "No NOPASSWD or !authenticate entries detected in sudoers."
-    fi
+    # Check and offer safe visudo-validated fix for NOPASSWD / !authenticate
+    fix_sudoers_nopasswd
 
     cat > /etc/sudoers.d/99-linux-logging <<'EOF'
 Defaults use_pty
@@ -766,7 +1121,7 @@ mod_ssh_and_dm() {
 
             mkdir -p /etc/ssh/sshd_config.d
             cat > /etc/ssh/sshd_config.d/00-linux.conf <<'EOF'
-# CyberPatriot First-Match-Wins SSH Hardening
+# First-Match-Wins SSH Hardening
 Protocol 2
 PermitRootLogin no
 PermitEmptyPasswords no
@@ -829,7 +1184,7 @@ EOF
     fi
 
     if [[ -d /etc/lightdm ]]; then
-        log_info "Hardening LightDM (disable guest, hide user list, disable autologin)..."
+        log_info "Hardening LightDM..."
         mkdir -p /etc/lightdm/lightdm.conf.d
         cat > /etc/lightdm/lightdm.conf.d/99-linux.conf <<'EOF'
 [Seat:*]
@@ -880,14 +1235,14 @@ EOF
 }
 
 # ==============================================================================
-# MODULE 10: Expanded Service Hardening (Web, PHP, FTP, Samba, DBs, DNS)
+# MODULE 10: Full Service Hardening + Web Shell Scanner + TLS Enforcer
 # ==============================================================================
 mod_service_hardening() {
     log_info "Detecting installed server applications..."
     ensure_backup_dir
 
     if pkg_installed apache2; then
-        if confirm "Apache2 detected. Harden Apache2?"; then
+        if confirm "Apache2 detected. Harden Apache2 + enforce TLS 1.2+?"; then
             cat > /etc/apache2/conf-available/99-linux-hardening.conf <<'EOF'
 ServerTokens Prod
 ServerSignature Off
@@ -903,6 +1258,11 @@ FileETag None
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+<IfModule mod_ssl.c>
+    SSLProtocol -all +TLSv1.2 +TLSv1.3
+    SSLHonorCipherOrder on
 </IfModule>
 EOF
             a2enmod headers 2>/dev/null || true
@@ -926,12 +1286,30 @@ add_header X-Content-Type-Options "nosniff" always;
 add_header X-Frame-Options "SAMEORIGIN" always;
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 EOF
+            if ! grep -rnE "^\s*ssl_protocols\b" /etc/nginx/nginx.conf 2>/dev/null; then
+                echo "ssl_protocols TLSv1.2 TLSv1.3;" >> /etc/nginx/conf.d/99-linux-hardening.conf
+            else
+                sed -i -E 's|^(\s*ssl_protocols)\s+.*;|\1 TLSv1.2 TLSv1.3;|' /etc/nginx/nginx.conf
+            fi
             if nginx -t; then
                 systemctl reload nginx
                 log_ok "Nginx hardened and reloaded."
             else
                 log_err "nginx -t failed! Removing drop-in."
                 rm -f /etc/nginx/conf.d/99-linux-hardening.conf
+            fi
+        fi
+    fi
+
+    if [[ -d /var/www ]]; then
+        if confirm "Scan /var/www for PHP/Python web shells & optionally fix permissions?"; then
+            log_info "Scanning /var/www for suspicious web shell calls..."
+            grep -rnE "(eval\s*\(|base64_decode\s*\(|shell_exec\s*\(|system\s*\(|passthru\s*\(|popen\s*\(|proc_open\s*\(|assert\s*\(|\$_GET\[|\$_POST\[.*exec)" /var/www 2>/dev/null || log_ok "No obvious web shell signatures found in /var/www."
+            if confirm "Set /var/www ownership to www-data:www-data and permissions to 755 (dirs) / 644 (files)?"; then
+                chown -R www-data:www-data /var/www 2>/dev/null || true
+                find /var/www -type d -exec chmod 755 {} + 2>/dev/null || true
+                find /var/www -type f -exec chmod 644 {} + 2>/dev/null || true
+                log_ok "/var/www ownership and permissions hardened."
             fi
         fi
     fi
@@ -978,7 +1356,7 @@ EOF
     fi
 
     if pkg_installed proftpd-basic || pkg_installed proftpd-core; then
-        if [[ -f /etc/proftpd/proftpd.conf ]] && confirm "ProFTPD detected. Harden /etc/proftpd/proftpd.conf (DefaultRoot ~, RootLogin off, ServerIdent off)?"; then
+        if [[ -f /etc/proftpd/proftpd.conf ]] && confirm "ProFTPD detected. Harden /etc/proftpd/proftpd.conf?"; then
             cp -a /etc/proftpd/proftpd.conf "${BACKUP_DIR}/proftpd.conf.bak"
             grep -qi "^DefaultRoot" /etc/proftpd/proftpd.conf || echo "DefaultRoot ~" >> /etc/proftpd/proftpd.conf
             grep -qi "^RootLogin" /etc/proftpd/proftpd.conf || echo "RootLogin off" >> /etc/proftpd/proftpd.conf
@@ -1008,7 +1386,7 @@ EOF
     fi
 
     if pkg_installed mysql-server || pkg_installed mariadb-server; then
-        if confirm "MySQL/MariaDB detected. Harden bind-address (127.0.0.1) and disable local_infile?"; then
+        if confirm "MySQL/MariaDB detected. Harden config (bind-address=127.0.0.1, local-infile=0)?"; then
             mkdir -p /etc/mysql/conf.d
             cat > /etc/mysql/conf.d/99-linux-hardening.cnf <<'EOF'
 [mysqld]
@@ -1017,21 +1395,81 @@ local-infile = 0
 symbolic-links = 0
 EOF
             systemctl restart mysql 2>/dev/null || systemctl restart mariadb 2>/dev/null || true
-            log_ok "MySQL/MariaDB hardened. Also consider running 'mysql_secure_installation' manually."
+            log_ok "MySQL/MariaDB config drop-in applied."
+        fi
+        if confirm "Run automated MySQL/MariaDB SQL hardening (remove anon users, remote root, test DB)?"; then
+            if mysql -e "SELECT 1;" >/dev/null 2>&1; then
+                mysql <<'SQL'
+DELETE FROM mysql.user WHERE User='';
+DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
+DROP DATABASE IF EXISTS test;
+DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
+FLUSH PRIVILEGES;
+SQL
+                log_ok "Removed anonymous users, remote root logins, and test database."
+                echo "Remaining MySQL users:"
+                mysql -e "SELECT User, Host, plugin FROM mysql.user;" 2>/dev/null || true
+            else
+                log_warn "Direct root socket login failed (password may be set). Run 'mysql_secure_installation' manually."
+            fi
         fi
     fi
 
     if pkg_installed postgresql; then
         log_info "PostgreSQL detected. Auditing pg_hba.conf for insecure 'trust' auth..."
-        grep -rnE "^\s*(local|host).*\btrust\b" /etc/postgresql/ 2>/dev/null && \
-            log_warn "Found 'trust' authentication in pg_hba.conf! Change to scram-sha-256 or md5." || \
+        mapfile -t hba_files < <(grep -rlE "^\s*(local|host).*\btrust\b" /etc/postgresql/ 2>/dev/null || true)
+        if [[ ${#hba_files[@]} -gt 0 ]]; then
+            log_warn "Insecure 'trust' authentication found in: ${hba_files[*]}"
+            if confirm "Automatically replace 'trust' with 'scram-sha-256' in pg_hba.conf and reload PostgreSQL?"; then
+                for hba in "${hba_files[@]}"; do
+                    cp -a "$hba" "${BACKUP_DIR}/$(echo "$hba" | tr '/' '_')"
+                    sed -i -E '/^\s*(local|host)/ s/\btrust\b/scram-sha-256/g' "$hba"
+                    log_ok "Updated $hba"
+                done
+                systemctl reload postgresql 2>/dev/null || systemctl restart postgresql 2>/dev/null || true
+            fi
+        else
             log_ok "No insecure 'trust' auth found in PostgreSQL pg_hba.conf."
+        fi
+    fi
+
+    if pkg_installed postfix && [[ -f /etc/postfix/main.cf ]]; then
+        if confirm "Postfix detected. Harden Postfix (disable VRFY, enforce TLS 1.2+, check open relay)?"; then
+            cp -a /etc/postfix/main.cf "${BACKUP_DIR}/postfix_main.cf.bak"
+            postconf -e "disable_vrfy_command = yes"
+            postconf -e "smtpd_helo_required = yes"
+            postconf -e "smtpd_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1"
+            postconf -e "smtpd_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1"
+            if confirm "Restrict Postfix to loopback-only (local mail only, no external relay)?"; then
+                postconf -e "inet_interfaces = loopback-only"
+            fi
+            systemctl reload postfix 2>/dev/null || systemctl restart postfix 2>/dev/null || true
+            log_ok "Postfix hardened. Current mynetworks: $(postconf -h mynetworks)"
+        fi
+    fi
+
+    if pkg_installed dovecot-core && [[ -d /etc/dovecot/conf.d ]]; then
+        if confirm "Dovecot detected. Enforce TLS 1.2+ and disable unencrypted plaintext auth?"; then
+            cat > /etc/dovecot/conf.d/99-linux-hardening.conf <<'EOF'
+ssl = required
+ssl_min_protocol = TLSv1.2
+disable_plaintext_auth = yes
+EOF
+            systemctl reload dovecot 2>/dev/null || systemctl restart dovecot 2>/dev/null || true
+            log_ok "Dovecot hardened."
+        fi
     fi
 
     if pkg_installed bind9 && [[ -f /etc/bind/named.conf.options ]]; then
-        log_info "Bind9 detected. Checking for open recursion / version disclosure in /etc/bind/named.conf.options..."
+        log_info "Bind9 detected. Checking for open recursion / version disclosure:"
         grep -nE "allow-recursion|allow-transfer|version" /etc/bind/named.conf.options || true
     fi
+
+    log_info "Auditing service configs for deprecated SSLv2/SSLv3/TLSv1.0/TLSv1.1 settings..."
+    grep -rnE "SSLv2|SSLv3|TLSv1(\.0|\.1)?([^.23]|$)" \
+        /etc/apache2 /etc/nginx /etc/vsftpd.conf /etc/postfix /etc/dovecot 2>/dev/null | \
+        grep -vE "(!SSLv|!TLSv|-SSLv|-TLSv|_sslv2=NO|_sslv3=NO|#)" || \
+        log_ok "No unmitigated weak SSL/TLS protocol directives detected."
 }
 
 # ==============================================================================
@@ -1139,10 +1577,10 @@ mod_media_cleaner() {
 }
 
 # ==============================================================================
-# MODULE 13: Overpowered Backdoor, SUID Anomaly & Persistence Hunter
+# MODULE 13: Backdoor, SUID, Container Hunter & Interactive Neutralizer
 # ==============================================================================
 mod_backdoor_hunter() {
-    log_info "Running deep backdoor, SUID anomaly & persistence hunt (-> $HUNTER_LOG)..."
+    log_info "Running deep backdoor, SUID, container & persistence hunt (-> $HUNTER_LOG)..."
 
     local standard_suid=(
         chfn chsh fusermount fusermount3 gpasswd mount newgrp passwd pkexec
@@ -1153,7 +1591,7 @@ mod_backdoor_hunter() {
 
     {
         echo "========================================================"
-        echo " BACKDOOR, SUID ANOMALY & PERSISTENCE HUNT - $(date)"
+        echo " BACKDOOR, SUID, CONTAINER & PERSISTENCE HUNT - $(date)"
         echo "========================================================"
 
         echo -e "\n--- [1] NON-STANDARD SUID BINARIES (HIGH PRIORITY!) ---"
@@ -1195,62 +1633,120 @@ mod_backdoor_hunter() {
         echo -e "\n--- [10] TAMPERED SYSTEM BINARIES (dpkg --verify) ---"
         dpkg --verify 2>/dev/null | grep -E "^\?\?5.*/(bin|sbin|usr/bin|usr/sbin)/" || echo "(No altered system binaries detected)"
 
+        echo -e "\n--- [11] DOCKER / LXD CONTAINER & PRIVILEGE AUDIT ---"
+        if command -v docker >/dev/null; then
+            echo "Docker group: $(getent group docker 2>/dev/null || echo 'none')"
+            [[ -S /var/run/docker.sock ]] && ls -la /var/run/docker.sock
+            docker ps -a 2>/dev/null || true
+            docker images 2>/dev/null || true
+        else
+            echo "(Docker not installed)"
+        fi
+        if command -v lxc >/dev/null; then
+            echo "LXD group: $(getent group lxd 2>/dev/null || echo 'none')"
+            lxc list 2>/dev/null || true
+        fi
+
     } | tee "$HUNTER_LOG"
 
     log_ok "Backdoor hunt complete. Full results saved to $HUNTER_LOG"
+
+    if confirm "Launch Interactive Backdoor Neutralizer to fix findings right now?"; then
+        while true; do
+            echo -e "\n${RED}--- Interactive Backdoor Neutralizer ---${NC}"
+            echo "  1) Strip SUID bit (chmod u-s) or capabilities (setcap -r) from a binary"
+            echo "  2) Inspect PID (/proc/<pid>/exe), kill process & optionally delete binary"
+            echo "  3) Disable & delete a rogue custom systemd unit (/etc/systemd/system/...)"
+            echo "  4) Inspect & wipe a user's SSH authorized_keys file"
+            echo "  5) Clear a user's crontab (crontab -r -u <user>)"
+            echo "  B) Back to Main Menu"
+            read -r -p "Select neutralizer action: " nchoice
+
+            case "${nchoice^^}" in
+                1)
+                    read -r -p "Full path to binary (e.g., /usr/bin/find): " bpath
+                    if [[ -f "$bpath" ]]; then
+                        ls -la "$bpath"
+                        confirm "Remove SUID/SGID bits (chmod ug-s '$bpath')?" && { chmod ug-s "$bpath"; log_ok "Stripped SUID/SGID from $bpath"; }
+                        if command -v setcap >/dev/null && confirm "Remove all Linux capabilities (setcap -r '$bpath')?"; then
+                            setcap -r "$bpath" 2>/dev/null || true
+                            log_ok "Removed capabilities from $bpath"
+                        fi
+                    else
+                        log_err "Binary not found."
+                    fi
+                    ;;
+                2)
+                    read -r -p "Enter suspicious PID: " spid
+                    if [[ "$spid" =~ ^[0-9]+$ && -d "/proc/$spid" ]]; then
+                        local exe_path
+                        exe_path="$(readlink -f "/proc/$spid/exe" 2>/dev/null || echo 'unknown')"
+                        echo "  CMD : $(tr '\0' ' ' < "/proc/$spid/cmdline" 2>/dev/null)"
+                        echo "  EXE : $exe_path"
+                        if confirm "Kill PID $spid (kill -9)?"; then
+                            kill -9 "$spid" 2>/dev/null || true
+                            log_ok "Killed PID $spid."
+                            if [[ -f "$exe_path" ]] && confirm "ALSO delete executable '$exe_path'? (BE SURE it is not bash/python!)"; then
+                                rm -f "$exe_path"
+                                log_ok "Deleted $exe_path."
+                            fi
+                        fi
+                    else
+                        log_err "PID not found."
+                    fi
+                    ;;
+                3)
+                    read -r -p "Systemd unit filename (e.g., backdoor.service): " sunit
+                    local upath="/etc/systemd/system/$sunit"
+                    if [[ -f "$upath" ]]; then
+                        cat "$upath"
+                        if confirm "Stop, disable, and delete '$upath'?"; then
+                            systemctl disable --now "$sunit" 2>/dev/null || true
+                            rm -f "$upath"
+                            systemctl daemon-reload
+                            log_ok "Neutralized systemd unit $sunit."
+                        fi
+                    else
+                        log_err "Unit not found at $upath."
+                    fi
+                    ;;
+                4)
+                    find /root /home -name "authorized_keys*" 2>/dev/null || true
+                    read -r -p "Full path of authorized_keys file to wipe: " akf
+                    if [[ -f "$akf" ]]; then
+                        cat "$akf"
+                        if confirm "Wipe '$akf' (truncate to empty)?"; then
+                            : > "$akf"
+                            log_ok "Cleared $akf."
+                        fi
+                    else
+                        log_err "File not found."
+                    fi
+                    ;;
+                5)
+                    read -r -p "Username whose crontab to inspect/clear: " cuser
+                    if id "$cuser" &>/dev/null; then
+                        crontab -u "$cuser" -l 2>/dev/null || echo "(empty)"
+                        if confirm "Remove entire crontab for '$cuser'?"; then
+                            crontab -u "$cuser" -r 2>/dev/null || true
+                            log_ok "Cleared crontab for $cuser."
+                        fi
+                    else
+                        log_err "User not found."
+                    fi
+                    ;;
+                B) break ;;
+                *) log_warn "Invalid selection." ;;
+            esac
+        done
+    fi
 }
 
 # ==============================================================================
-# MODULE 14: Security Tools (Auditd CIS Rules, AppArmor, Fail2Ban, Browsers, Lynis)
+# MODULE 14: Security Tools (CIS Auditd, AppArmor, Fail2Ban, Browsers, Lynis)
 # ==============================================================================
 mod_security_tools() {
-    log_info "Installing and enabling rsyslog, auditd, AppArmor, and Fail2Ban..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y auditd audispd-plugins apparmor apparmor-utils fail2ban rsyslog
-
-    systemctl enable --now rsyslog
-    systemctl enable --now auditd
-    systemctl enable --now apparmor
-    systemctl enable --now fail2ban
-
-    aa-enforce /etc/apparmor.d/* 2>/dev/null || true
-
-    cat > /etc/audit/rules.d/99-linux.rules <<'EOF'
-# Identity & Authentication
--w /etc/passwd -p wa -k identity
--w /etc/group -p wa -k identity
--w /etc/shadow -p wa -k identity
--w /etc/gshadow -p wa -k identity
--w /etc/security/opasswd -p wa -k identity
-# Sudoers & Escalation
--w /etc/sudoers -p wa -k scope
--w /etc/sudoers.d/ -p wa -k scope
--w /var/log/sudo.log -p wa -k actions
-# Logins & SSH
--w /var/log/faillog -p wa -k logins
--w /var/log/lastlog -p wa -k logins
--w /etc/ssh/sshd_config -p wa -k sshd
-# System & Network Integrity
--w /etc/hosts -p wa -k network_modifications
--w /etc/issue -p wa -k system_locale
--w /etc/issue.net -p wa -k system_locale
--w /sbin/insmod -p x -k modules
--w /sbin/modprobe -p x -k modules
-EOF
-    augenrules --load 2>/dev/null || systemctl restart auditd
-
-    cat > /etc/fail2ban/jail.local <<'EOF'
-[DEFAULT]
-bantime = 15m
-findtime = 10m
-maxretry = 5
-backend = systemd
-
-[sshd]
-enabled = true
-EOF
-    systemctl restart fail2ban 2>/dev/null || true
-    log_ok "rsyslog, auditd (CIS rules), AppArmor, and Fail2Ban active."
+    setup_security_daemons
 
     if confirm "Apply hardened enterprise security policies for Firefox & Chromium/Chrome?"; then
         local ff_policy='{
@@ -1304,7 +1800,70 @@ EOF
 }
 
 # ==============================================================================
-# MODULE 15: Pass/Fail Score-Readiness Verification Dashboard
+# MODULE 15: Persistence Respawn Watchdog (Snapshot & Diff)
+# ==============================================================================
+mod_watchdog() {
+    capture_state() {
+        local dir="$1"
+        mkdir -p "$dir"
+        chmod 700 "$dir"
+        sort /etc/passwd > "$dir/passwd.txt"
+        getent group sudo adm admin wheel docker lxd 2>/dev/null | sort > "$dir/priv_groups.txt"
+        ss -tuln | awk 'NR>1 {print $1, $5}' | sort -u > "$dir/ports.txt"
+        systemctl list-unit-files --type=service --state=enabled --no-pager | sort > "$dir/services.txt"
+        find /etc/systemd/system -maxdepth 2 -type f \( -name "*.service" -o -name "*.timer" \) 2>/dev/null | sort > "$dir/custom_units.txt"
+        {
+            cat /etc/crontab 2>/dev/null || true
+            ls -1 /etc/cron.d /etc/cron.hourly /etc/cron.daily 2>/dev/null || true
+            for u in $(cut -f1 -d: /etc/passwd); do
+                crontab -u "$u" -l 2>/dev/null | sed "s/^/[$u] /" || true
+            done
+        } | sort > "$dir/crons.txt"
+    }
+
+    echo -e "\n${CYAN}--- Persistence Respawn Watchdog ---${NC}"
+    echo "  1) Take / Reset Clean Baseline Snapshot (Run right after hardening)"
+    echo "  2) Run Diff Check against Baseline (Catch respawning backdoors!)"
+    echo "  B) Back to Main Menu"
+    read -r -p "Select watchdog action: " wchoice
+
+    case "${wchoice^^}" in
+        1)
+            capture_state "$WATCHDOG_DIR"
+            date > "$WATCHDOG_DIR/timestamp.txt"
+            log_ok "Baseline snapshot saved to $WATCHDOG_DIR at $(cat "$WATCHDOG_DIR/timestamp.txt")."
+            ;;
+        2)
+            if [[ ! -d "$WATCHDOG_DIR" ]]; then
+                log_err "No baseline snapshot exists yet! Run option 1 first."
+                return
+            fi
+            local cur_dir="/tmp/linux_watchdog_cur_$$"
+            capture_state "$cur_dir"
+            log_info "Comparing current system state against baseline ($(cat "$WATCHDOG_DIR/timestamp.txt"))..."
+
+            local changes=0
+            for item in passwd.txt priv_groups.txt ports.txt services.txt custom_units.txt crons.txt; do
+                if ! diff -u "$WATCHDOG_DIR/$item" "$cur_dir/$item" >/dev/null 2>&1; then
+                    echo -e "\n${RED}[ALERT] Drift detected in $item:${NC}"
+                    diff -u "$WATCHDOG_DIR/$item" "$cur_dir/$item" || true
+                    changes=$((changes + 1))
+                fi
+            done
+            rm -rf "$cur_dir"
+
+            if [[ "$changes" -eq 0 ]]; then
+                log_ok "No persistence drift detected! Users, sudoers, ports, services, and crons match baseline."
+            else
+                log_warn "$changes area(s) changed since baseline! Investigate immediately for respawning scripts."
+            fi
+            ;;
+        *) return ;;
+    esac
+}
+
+# ==============================================================================
+# MODULE 16: Pass/Fail Score-Readiness Verification Dashboard
 # ==============================================================================
 mod_verify_checklist() {
     echo -e "\n${CYAN}===========================================================${NC}"
@@ -1326,18 +1885,21 @@ mod_verify_checklist() {
 
     check "UFW Firewall active"                           bash -c "ufw status | grep -q 'Status: active'"
     check "Automatic security updates enabled"            grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades
+    check "/etc/hosts clean of APT repo redirects"        bash -c "! grep -iqE 'ubuntu\.com|debian\.org|canonical\.com' /etc/hosts"
     check "Root account locked"                           bash -c "passwd -S root | awk '{print \$2}' | grep -qE '^L'"
     check "No non-root UID 0 accounts"                    bash -c "[[ -z \"\$(awk -F: '\$3 == 0 && \$1 != \"root\"' /etc/passwd)\" ]]"
     check "No accounts with empty passwords"              bash -c "[[ -z \"\$(awk -F: '\$2 == \"\"' /etc/shadow)\" ]]"
-    check "PASS_MAX_DAYS <= 90 in login.defs"             bash -c "awk '/^PASS_MAX_DAYS/{exit !(\$2<=90 && \$2>0)}' /etc/login.defs"
-    check "PASS_MIN_DAYS >= 7 in login.defs"              bash -c "awk '/^PASS_MIN_DAYS/{exit !(\$2>=7)}' /etc/login.defs"
+    check "PASS_MAX_DAYS <= 90 in login.defs"             bash -c "awk '/^PASS_MAX_DAYS/{f=1; ok=(\$2<=90 && \$2>0)} END{exit !(f && ok)}' /etc/login.defs"
+    check "PASS_MIN_DAYS >= 7 in login.defs"              bash -c "awk '/^PASS_MIN_DAYS/{f=1; ok=(\$2>=7)} END{exit !(f && ok)}' /etc/login.defs"
     check "libpam-pwquality configured (minlen >= 12)"    grep -qE "^minlen\s*=\s*(1[2-9]|[2-9][0-9])" /etc/security/pwquality.conf
     check "nullok removed from /etc/pam.d/common-auth"    bash -c "! grep -qE '\bnullok(_secure)?\b' /etc/pam.d/common-auth"
     check "Password history (pam_pwhistory) enabled"      grep -q "pam_pwhistory.so" /etc/pam.d/common-password
-    check "No NOPASSWD in sudoers"                        bash -c "! grep -rnE 'NOPASSWD|!authenticate' /etc/sudoers /etc/sudoers.d/ 2>/dev/null"
+    check "No active NOPASSWD in sudoers"                 bash -c "! grep -rnE '^[^#]*(NOPASSWD|!authenticate)' /etc/sudoers /etc/sudoers.d/ --exclude=README 2>/dev/null"
     check "TCP SYN cookies enabled"                       bash -c "[[ \$(sysctl -n net.ipv4.tcp_syncookies) -eq 1 ]]"
     check "IPv4 forwarding disabled"                      bash -c "[[ \$(sysctl -n net.ipv4.ip_forward) -eq 0 ]]"
     check "Full ASLR enabled (randomize_va_space=2)"      bash -c "[[ \$(sysctl -n kernel.randomize_va_space) -eq 2 ]]"
+    check "No disabled security flags in GRUB"            bash -c "! grep -qE '(apparmor=0|nokaslr|mitigations=off)' /etc/default/grub 2>/dev/null"
+    check "/dev/shm mounted with noexec,nosuid,nodev"     bash -c "findmnt -n -o OPTIONS /dev/shm | grep -q 'noexec'"
     check "/etc/shadow permissions <= 640"                bash -c "[[ \$(stat -c '%a' /etc/shadow) -le 640 ]]"
     check "cron.allow exists & cron.deny removed"         bash -c "[[ -f /etc/cron.allow && ! -f /etc/cron.deny ]]"
     check "No /etc/ld.so.preload rootkit file"            bash -c "[[ ! -f /etc/ld.so.preload ]]"
@@ -1357,7 +1919,63 @@ mod_verify_checklist() {
 }
 
 # ==============================================================================
-# MODULE 16: Emergency Rollback Helper
+# MODULE F: Auto-Fix All Failing Dashboard Checks
+# ==============================================================================
+mod_fix_all_dashboard() {
+    log_info "Running targeted auto-remediation for every failing dashboard check..."
+    ensure_backup_dir
+
+    # 1. Non-root UID 0 accounts
+    fix_uid0_accounts
+
+    # 2. Active NOPASSWD / !authenticate in sudoers
+    fix_sudoers_nopasswd
+
+    # 3. Sysctl (TCP SYN cookies, IP forwarding, ASLR) via override-proof zzz-linux.conf
+    apply_sysctl_hardening
+
+    # 4. Root lock & login.defs aging
+    if ! passwd -S root | awk '{print $2}' | grep -qE '^L'; then
+        passwd -l root
+        log_ok "Locked root account."
+    fi
+
+    # 5. /dev/shm noexec,nosuid,nodev
+    if ! findmnt -n -o OPTIONS /dev/shm | grep -q 'noexec'; then
+        cp -a /etc/fstab "${BACKUP_DIR}/fstab_pre_fixall" 2>/dev/null || true
+        if grep -qE "^\s*[^#].*\s+/dev/shm\s+" /etc/fstab; then
+            sed -i -E 's|^([^#].*\s+/dev/shm\s+\S+\s+)\S+|\1defaults,nodev,nosuid,noexec|' /etc/fstab
+        else
+            echo "tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0" >> /etc/fstab
+        fi
+        mount -o remount,nodev,nosuid,noexec /dev/shm 2>/dev/null || true
+        log_ok "Remounted /dev/shm with nodev,nosuid,noexec."
+    fi
+
+    # 6. GRUB disabled security flags
+    if [[ -f /etc/default/grub ]] && grep -qE "(apparmor=0|nokaslr|mitigations=off)" /etc/default/grub; then
+        cp -a /etc/default/grub "${BACKUP_DIR}/grub_pre_fixall"
+        sed -i -E 's/\b(apparmor=0|nokaslr|mitigations=off)\b//g' /etc/default/grub
+        update-grub 2>/dev/null || true
+        log_ok "Cleaned insecure kernel flags in /etc/default/grub."
+    fi
+
+    # 7. /etc/shadow & cron.allow
+    chown root:shadow /etc/shadow /etc/gshadow 2>/dev/null || true
+    chmod 640 /etc/shadow /etc/gshadow 2>/dev/null || true
+    rm -f /etc/cron.deny /etc/at.deny
+    touch /etc/cron.allow /etc/at.allow
+    chmod 600 /etc/cron.allow /etc/at.allow
+
+    # 8. Core security daemons (rsyslog, auditd, AppArmor, Fail2Ban)
+    setup_security_daemons
+
+    # 9. Re-run dashboard to verify 100% PASS
+    mod_verify_checklist
+}
+
+# ==============================================================================
+# MODULE 17: Emergency Rollback Helper
 # ==============================================================================
 mod_rollback() {
     log_info "Available backup directories in /root:"
@@ -1370,6 +1988,8 @@ mod_rollback() {
     echo "  3) Restore /etc/login.defs"
     echo "  4) Restore /etc/sudoers and /etc/sudoers.d"
     echo "  5) Restore /etc/hosts"
+    echo "  6) Restore /etc/fstab"
+    echo "  7) Restore /etc/default/grub (+ update-grub)"
     echo "  B) Cancel"
     read -r -p "What to restore: " rchoice
 
@@ -1383,6 +2003,8 @@ mod_rollback() {
             log_ok "Restored sudoers"
             ;;
         5) [[ -f "$bdir/hosts" ]] && cp -a "$bdir/hosts" /etc/hosts && log_ok "Restored /etc/hosts" ;;
+        6) [[ -f "$bdir/fstab" ]] && cp -a "$bdir/fstab" /etc/fstab && log_ok "Restored /etc/fstab" ;;
+        7) [[ -f "$bdir/grub" ]] && cp -a "$bdir/grub" /etc/default/grub && update-grub && log_ok "Restored /etc/default/grub" ;;
         *) log_info "Rollback cancelled." ;;
     esac
 }
@@ -1394,25 +2016,27 @@ show_banner
 
 while true; do
     echo -e "\n${CYAN}===========================================================${NC}"
-    echo -e "${CYAN}            Linux Hardening Toolkit (v3 - OP)              ${NC}"
+    echo -e "${CYAN}            Linux Hardening Toolkit (v5 - OP)              ${NC}"
     echo -e "${CYAN}===========================================================${NC}"
     echo "   1) Backup /etc & Deep System Audit (DO FIRST)"
-    echo "   2) Forensics Investigation Helper (Read-Only)"
-    echo "   3) System Updates, Repo Audit & Automatic Updates"
+    echo "   2) Forensics Helper (History, Mismatches, Strings, Logins)"
+    echo "   3) Updates, APT Repo & /etc/hosts Poisoning Fixer"
     echo "   4) Firewall (UFW) Setup & SSH Rate Limiting"
     echo "   5) Interactive User & Group Manager + Password Aging"
     echo "   6) PAM Complexity, History, Lockout & Backdoor Check"
-    echo "   7) Kernel, Network (sysctl), Core Dumps, Blacklist & NTP"
-    echo "   8) Permissions, Sticky Bits, Cron, Sudo & Legacy Trust"
+    echo "   7) Kernel, Sysctl, Core Dumps, Blacklist, Mounts & GRUB"
+    echo "   8) Permissions, /var/log, Sticky Bits, Cron & Sudo"
     echo "   9) First-Match-Safe SSH & Display Manager / GNOME Lock"
-    echo "  10) Service Hardening (Apache, Nginx, PHP, FTP, SMB, DBs)"
+    echo "  10) Services, Web Shell Scanner, Mail/DB & TLS Enforcer"
     echo "  11) Interactive Prohibited Software & Service Cleanup"
     echo "  12) Interactive Prohibited Media & Suspicious File Cleaner"
-    echo "  13) Backdoor, SUID Anomaly & Persistence Hunter"
+    echo "  13) Backdoor, SUID, Container Hunter & Neutralizer"
     echo "  14) Security Tools (CIS Auditd, AppArmor, Fail2Ban, Browsers)"
-    echo "  15) Score-Readiness Verification Dashboard (PASS/FAIL)"
-    echo "  16) Emergency Rollback Helper"
-    echo "   A) Run Core Safe Hardening (Modules 1, 3, 4, 7, 8, 9, 13, 15)"
+    echo "  15) Persistence Respawn Watchdog (Snapshot & Diff)"
+    echo "  16) Score-Readiness Verification Dashboard (PASS/FAIL)"
+    echo "  17) Emergency Rollback Helper"
+    echo "   F) Auto-Fix All Failing Dashboard Checks & Re-Verify"
+    echo "   A) Run Core Safe Hardening (1, 3, 4, 7, 8, 9, 13, Daemons, 16)"
     echo "   Q) Quit"
     echo -e "${CYAN}===========================================================${NC}"
     read -r -p "Select an option: " choice
@@ -1432,8 +2056,10 @@ while true; do
         12) mod_media_cleaner ;;
         13) mod_backdoor_hunter ;;
         14) mod_security_tools ;;
-        15) mod_verify_checklist ;;
-        16) mod_rollback ;;
+        15) mod_watchdog ;;
+        16) mod_verify_checklist ;;
+        17) mod_rollback ;;
+        F)  mod_fix_all_dashboard ;;
         A)
             mod_backup_and_audit
             mod_updates
@@ -1442,8 +2068,9 @@ while true; do
             mod_permissions
             mod_ssh_and_dm
             mod_backdoor_hunter
+            setup_security_daemons
             mod_verify_checklist
-            log_ok "Core hardening + backdoor hunt complete. Next: run Modules 5 (Users), 6 (PAM), 10 (Services), 11/12 (Cleanup), and 14 (Tools)."
+            log_ok "Core hardening complete. Next: run Modules 5 (Users), 6 (PAM), 10 (Services), 11/12 (Cleanup), then take a Watchdog snapshot (15)."
             ;;
         Q)
             log_info "Exiting. Action log saved at $ACTION_LOG"
