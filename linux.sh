@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# linux.sh - CyberPatriot Modular Linux Hardening & Audit Toolkit (v6)
+# linux.sh - CyberPatriot Modular Linux Hardening & Audit Toolkit (v7)
 # Supported: Ubuntu 20.04/22.04/24.04, Debian 11/12, Linux Mint
 # ==============================================================================
 # EXECUTION ORDER FOR 75+ POINTS:
 #   1. Read the README completely.
 #   2. Run Module 1 (Backup & Audit) + Module 2 (Forensics Helper).
 #   3. Answer ALL Forensics Questions BEFORE deleting any files or users.
-#   4. Run Core Safe Hardening (A), then Users (5), PAM (6), Services (10),
-#      Prohibited Cleanup (11), Media Cleaner (12), Tools/Browsers (14),
-#      Auto-Fix Dashboard (F), and take a Watchdog snapshot (15).
+#   4. Run Core Safe Hardening (A), Python Backdoor Hunter (P), Users (5),
+#      PAM (6), Services (10), Prohibited Cleanup (11), Media Cleaner (12),
+#      Tools/Browsers (14), Auto-Fix Dashboard (F), and Watchdog (15).
 # ==============================================================================
 
 set -uo pipefail
@@ -26,6 +26,7 @@ WATCHDOG_DIR="/root/linux_watchdog_base"
 AUDIT_LOG="/root/linux_audit_report.txt"
 ACTION_LOG="/root/linux_actions_${TIMESTAMP}.log"
 HUNTER_LOG="/root/linux_backdoor_hunt.txt"
+PY_HUNTER_LOG="/root/linux_python_backdoor_hunt.txt"
 MANUAL_PKG_LOG="/root/linux_manual_pkgs.txt"
 
 RED='\033[0;31m'
@@ -53,7 +54,7 @@ show_banner() {
     echo -e "${TF_PINK}${stripe}${NC}"
     echo -e "${TF_BLUE}${stripe}${NC}"
     echo -e "${TF_BLUE}${stripe}${NC}"
-    echo -e "${BOLD}${TF_BLUE}        linux.sh${NC} ${TF_PINK}-${NC} ${TF_WHITE}Linux Hardening & Audit Toolkit (v6)${NC}"
+    echo -e "${BOLD}${TF_BLUE}        linux.sh${NC} ${TF_PINK}-${NC} ${TF_WHITE}Linux Hardening & Audit Toolkit (v7)${NC}"
     echo ""
 }
 
@@ -320,7 +321,6 @@ greeter-hide-users=true
 greeter-show-manual-login=true
 autologin-user=
 EOF
-        # Neutralize planted allow-guest=true or autologin lines in main configs
         for lconf in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf /usr/share/lightdm/lightdm.conf.d/*.conf; do
             [[ -f "$lconf" && "$lconf" != "/etc/lightdm/lightdm.conf.d/99-linux.conf" ]] || continue
             sed -i -E 's/^\s*allow-guest\s*=\s*true/allow-guest=false/gi' "$lconf" 2>/dev/null || true
@@ -401,6 +401,7 @@ setup_security_daemons() {
 -w /etc/ssh/sshd_config -p wa -k sshd
 # System & Network Integrity
 -w /etc/hosts -p wa -k network_modifications
+-w /etc/environment -p wa -k env_modifications
 -w /etc/issue -p wa -k system_locale
 -w /etc/issue.net -p wa -k system_locale
 -w /sbin/insmod -p x -k modules
@@ -456,6 +457,7 @@ mod_backup_and_audit() {
     cp -a /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/login.defs \
           /etc/sudoers /etc/sudoers.d /etc/pam.d /etc/security /etc/sysctl.conf \
           /etc/sysctl.d /etc/crontab /etc/hosts /etc/fstab /etc/default/grub \
+          /etc/environment /etc/profile /etc/profile.d /etc/bash.bashrc \
           /etc/hosts.allow /etc/hosts.deny /etc/apt/sources.list /etc/apt/sources.list.d \
           "$BACKUP_DIR/" 2>/dev/null || true
 
@@ -553,9 +555,15 @@ mod_backup_and_audit() {
         echo "--- Held APT Packages ---"
         apt-mark showhold 2>/dev/null || true
 
-        echo -e "\n--- [16] STARTUP, GUI AUTOSTART & SHELL PERSISTENCE ---"
+        echo -e "\n--- [16] STARTUP, ENVIRONMENT VARIABLES & PYTHON HOOK QUICK CHECK ---"
         [[ -f /etc/rc.local ]] && echo "=== /etc/rc.local ===" && cat /etc/rc.local
         [[ -f /etc/ld.so.preload ]] && echo "=== /etc/ld.so.preload (CRITICAL!) ===" && cat /etc/ld.so.preload
+        echo "--- /etc/environment ---"
+        cat /etc/environment 2>/dev/null || true
+        echo "--- Suspicious Env Vars (PYTHON*, LD_*, BASH_ENV, PROMPT_COMMAND) ---"
+        grep -rnE '^[^#]*(PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|LD_PRELOAD|LD_LIBRARY_PATH|BASH_ENV|PROMPT_COMMAND)' \
+            /etc/environment /etc/profile /etc/profile.d/ /etc/bash.bashrc /etc/security/pam_env.conf \
+            /root/.bashrc /root/.profile /home/*/.bashrc /home/*/.profile /home/*/.bash_profile /home/*/.pam_environment 2>/dev/null || true
         echo "--- User GUI Autostart (.desktop) ---"
         find /home -path "*/.config/autostart/*.desktop" -exec echo "=== {} ===" \; -exec cat {} \; 2>/dev/null || true
         grep -rnE "nc |ncat |netcat|socat|bash -i|/dev/tcp|curl |wget |python3? -c|perl -e|base64|alias sudo=|alias su=" \
@@ -759,7 +767,6 @@ APT::Periodic::AutocleanInterval "7";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
 
-    # Ensure security origins are not commented out in 50unattended-upgrades
     if [[ -f /etc/apt/apt.conf.d/50unattended-upgrades ]]; then
         sed -i -E 's|^//(\s*"\$\{distro_id\}:\$\{distro_codename\}-security";)|\1|' /etc/apt/apt.conf.d/50unattended-upgrades
     fi
@@ -1025,7 +1032,6 @@ EOF
         pam-auth-update --enable pwquality 2>/dev/null || true
     fi
 
-    # Enforce inline pam_pwquality args in common-password (catches scoring engines that grep common-password directly)
     if grep -q "pam_pwquality.so" /etc/pam.d/common-password; then
         sed -i -E 's|^(\s*password\s+\S+\s+pam_pwquality\.so).*|\1 retry=3 minlen=12 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1 difok=3 enforce_for_root|' /etc/pam.d/common-password
         log_ok "Enforced inline pam_pwquality parameters in /etc/pam.d/common-password."
@@ -1034,19 +1040,16 @@ EOF
         log_ok "Inserted pam_pwquality line into /etc/pam.d/common-password."
     fi
 
-    # Remove nullok / nullok_secure
     if grep -qE "\bnullok(_secure)?\b" /etc/pam.d/common-auth; then
         sed -i -E 's/\bnullok_secure\b//g; s/\bnullok\b//g' /etc/pam.d/common-auth
         log_ok "Removed nullok from /etc/pam.d/common-auth."
     fi
 
-    # Enforce password history (remember=5)
     if ! grep -q "pam_pwhistory.so" /etc/pam.d/common-password; then
         sed -i '/pam_unix\.so/i password\trequired\t\t\tpam_pwhistory.so remember=5 use_authtok enforce_for_root' /etc/pam.d/common-password
         log_ok "Added pam_pwhistory (remember=5) to /etc/pam.d/common-password."
     fi
 
-    # Enforce SHA512 / yescrypt hashing
     if ! grep -qE "pam_unix\.so.*(sha512|yescrypt)" /etc/pam.d/common-password; then
         sed -i '/pam_unix\.so/ s/$/ sha512/' /etc/pam.d/common-password
     fi
@@ -1060,7 +1063,6 @@ EOF
 mod_sysctl() {
     apply_sysctl_hardening
 
-    # Core Dumps (limits.d + systemd-coredump)
     mkdir -p /etc/security/limits.d /etc/systemd/coredump.conf.d
     cat > /etc/security/limits.d/99-no-coredumps.conf <<'EOF'
 * hard core 0
@@ -1073,7 +1075,6 @@ ProcessSizeMax=0
 EOF
     log_ok "Core dumps disabled (limits.d + systemd-coredump)."
 
-    # Kernel Module Blacklist
     cat > /etc/modprobe.d/99-linux-blacklist.conf <<'EOF'
 install cramfs /bin/true
 install freevxfs /bin/true
@@ -1106,7 +1107,6 @@ EOF
         log_ok "IPv6 disabled."
     fi
 
-    # Mount Point Hardening (/dev/shm and /tmp)
     if confirm "Harden /dev/shm mount with nodev,nosuid,noexec in /etc/fstab and remount?"; then
         ensure_backup_dir
         cp -a /etc/fstab "${BACKUP_DIR}/fstab_pre_mod7" 2>/dev/null || true
@@ -1127,7 +1127,6 @@ EOF
         fi
     fi
 
-    # GRUB Security Flag Check & Repair
     if [[ -f /etc/default/grub ]]; then
         if grep -qE "(apparmor=0|nokaslr|selinux=0|mitigations=off|pti=off)" /etc/default/grub; then
             log_err "CRITICAL: Disabled kernel security flags found in /etc/default/grub:"
@@ -1164,11 +1163,9 @@ mod_permissions() {
 
     chmod 1777 /tmp /var/tmp 2>/dev/null || true
 
-    # Harden /var/log permissions (CIS)
     find /var/log -type f -exec chmod g-wx,o-rwx {} + 2>/dev/null || true
     log_ok "Hardened /var/log file permissions."
 
-    # Fix world-writable system files in /etc, /usr, /opt
     mapfile -t ww_files < <(find /etc /usr /opt -xdev -type f -perm -0002 2>/dev/null || true)
     if [[ ${#ww_files[@]} -gt 0 ]]; then
         log_warn "World-writable system files found (${#ww_files[@]}):"
@@ -1179,7 +1176,6 @@ mod_permissions() {
         fi
     fi
 
-    # Fix world-writable directories missing sticky bit
     mapfile -t no_sticky < <(find / -xdev -type d \( -perm -0002 -a ! -perm -1000 \) 2>/dev/null || true)
     if [[ ${#no_sticky[@]} -gt 0 ]]; then
         log_warn "World-writable directories missing sticky bit: ${no_sticky[*]}"
@@ -1189,7 +1185,6 @@ mod_permissions() {
         fi
     fi
 
-    # Check unowned files (-nouser / -nogroup)
     mapfile -t unowned < <(find /etc /home /opt /var/www -xdev \( -nouser -o -nogroup \) 2>/dev/null | head -n 40 || true)
     if [[ ${#unowned[@]} -gt 0 ]]; then
         log_warn "Unowned files detected:"
@@ -1200,7 +1195,6 @@ mod_permissions() {
         fi
     fi
 
-    # Cron & At
     chown root:root /etc/crontab /etc/anacrontab 2>/dev/null || true
     chmod 600 /etc/crontab /etc/anacrontab 2>/dev/null || true
     for dir in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.d; do
@@ -1215,7 +1209,6 @@ mod_permissions() {
     chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true
     chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
 
-    # Home directories & .ssh permissions
     for homedir in /home/*; do
         if [[ -d "$homedir" ]]; then
             chmod 750 "$homedir"
@@ -1226,7 +1219,6 @@ mod_permissions() {
         fi
     done
 
-    # Check TCP Wrappers (/etc/hosts.allow) for wide-open rules
     if [[ -f /etc/hosts.allow ]] && grep -qE '^\s*ALL\s*:\s*ALL' /etc/hosts.allow; then
         log_warn "Found permissive 'ALL: ALL' entry in /etc/hosts.allow!"
         if confirm "Comment out 'ALL: ALL' in /etc/hosts.allow?"; then
@@ -1235,7 +1227,6 @@ mod_permissions() {
         fi
     fi
 
-    # Legacy trust files
     mapfile -t legacy_files < <(find / -xdev \( -name ".rhosts" -o -name "hosts.equiv" -o -name ".netrc" \) 2>/dev/null || true)
     if [[ ${#legacy_files[@]} -gt 0 ]]; then
         log_warn "Insecure legacy trust files found: ${legacy_files[*]}"
@@ -1252,7 +1243,6 @@ export TMOUT
 EOF
     chmod 644 /etc/profile.d/99-linux-security.sh
 
-    # Check and fix NOPASSWD / !authenticate in sudoers
     fix_sudoers_nopasswd
 
     cat > /etc/sudoers.d/99-linux-logging <<'EOF'
@@ -1601,25 +1591,21 @@ EOF
 # ==============================================================================
 mod_prohibited_cleanup() {
     local bad_pkgs=(
-        # Hacking, recon, cracking & network attack tools
         nmap zenmap hydra hydra-gtk john john-data ophcrack ophcrack-cli
         wireshark tshark netcat-traditional netcat-openbsd ncat socat nikto
         aircrack-ng kismet medusa hashcat sqlmap ettercap-common ettercap-graphical
         dsniff hping3 yersinia fcrackzip pdfcrack crunch proxychains proxychains4
         gobuster dirb wfuzz macchanger bettercap responder crackmapexec
-        # Insecure/unnecessary servers & remote access
         telnet telnetd inetutils-telnetd rsh-server rsh-client talk talkd
         tftpd-hpa atftpd vsftpd pure-ftpd proftpd-basic proftpd-core
         tightvncserver tigervnc-standalone-server x11vnc xrdp vino remmina
         snmpd bind9 samba nfs-kernel-server apache2 nginx lighttpd squid privoxy
-        # Games & P2P / Anonymizers / Chat
         freeciv minetest aisleriot gnome-mahjongg gnome-mines gnome-sudoku
         supertux supertuxkart xonotic wesnoth 0ad dosbox steam lutris
         quadrapassel swell-foop tali iagno four-in-a-row five-or-more hitori
         klotski lightsoff gnome-nibbles gnome-robots gnome-tetravex frozen-bubble
         transmission-gtk transmission-common deluge qbittorrent ktorrent amule
         tor torbrowser-launcher hexchat irssi pidgin filezilla
-        # Telemetry / crash reporting
         apport whoopsie
     )
 
@@ -1644,7 +1630,6 @@ mod_prohibited_cleanup() {
         apt-get autoremove -y
     fi
 
-    # SECRET WEAPON: APT install history & manually installed packages report
     log_info "Generating manually installed packages & APT history report (-> $MANUAL_PKG_LOG)..."
     {
         echo "=== RECENT APT INSTALL COMMANDS (/var/log/apt/history.log) ==="
@@ -1732,7 +1717,237 @@ mod_media_cleaner() {
 }
 
 # ==============================================================================
-# MODULE 13: Backdoor, SUID, Container, Init.d Hunter & Interactive Neutralizer
+# MODULE P: Python Backdoor & Environment Variable Hunter + Neutralizer
+# ==============================================================================
+scan_python_backdoors_and_env() {
+    log_info "Running Python Backdoor & Environment Variable Hunt (-> $PY_HUNTER_LOG)..."
+
+    local benign_env='^(USER|LOGNAME|HOME|PATH|SHELL|TERM|LANG|LC_.*|PWD|OLDPWD|SHLVL|_|XDG_.*|DBUS_.*|DISPLAY|XAUTHORITY|DESKTOP_.*|GDMSESSION|GNOME_.*|GTK_.*|QT_.*|SSH_AUTH_SOCK|SSH_CLIENT|SSH_CONNECTION|SSH_TTY|GPG_AGENT_INFO|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MEMORY_PRESSURE_.*|NOTIFY_SOCKET|LISTEN_.*|COLORTERM|LS_COLORS|LESSCLOSE|LESSOPEN|MAIL|WINDOWPATH|SESSION_MANAGER|MANAGERPID|MOTD_SHOWN|IM_CONFIG_.*|UBUNTU_MENUPROXY|PAPERSIZE|CLUTTER_.*|GIO_.*|GJS_.*|GSM_.*|XMODIFIERS|VTE_VERSION|VIRTUAL_ENV|CONDA_.*|SUDO_.*|DEBIAN_FRONTEND|TERM_PROGRAM.*)='
+    local py_sig='(socket\.socket|pty\.spawn|os\.dup2|subprocess\.(Popen|call|run|check_output)|os\.(system|popen|fork|setsid)|base64\.b64decode|marshal\.loads|codecs\.decode|http\.server|SimpleHTTPServer|socketserver|paramiko|\/bin\/(ba)?sh|exec\s*\(|eval\s*\()'
+    local py_env_sig='(os\.environ|os\.putenv|os\.getenv|environ\[)'
+
+    {
+        echo "========================================================"
+        echo " PYTHON BACKDOOR & ENVIRONMENT VARIABLE HUNT - $(date)"
+        echo "========================================================"
+
+        echo -e "\n--- [1] RUNNING PYTHON PROCESSES & THEIR LIVE /proc/<pid>/environ ---"
+        local py_proc_count=0
+        for pdir in /proc/[0-9]*; do
+            local pid="${pdir#/proc/}"
+            [[ -r "$pdir/cmdline" ]] || continue
+            local exe cmd
+            exe="$(readlink -f "$pdir/exe" 2>/dev/null || true)"
+            cmd="$(tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null || true)"
+            if [[ "$exe" == *python* || "$cmd" == *python* ]]; then
+                py_proc_count=$((py_proc_count + 1))
+                local puser
+                puser="$(ps -o user= -p "$pid" 2>/dev/null | xargs || echo 'unknown')"
+                echo "  [PID $pid | User: $puser] EXE: $exe"
+                echo "    CMD: $cmd"
+                if [[ -r "$pdir/environ" ]]; then
+                    local env_dump
+                    env_dump="$(tr '\0' '\n' < "$pdir/environ" 2>/dev/null || true)"
+                    if [[ -z "$env_dump" ]]; then
+                        echo "    [ALERT] EMPTY / WIPED /proc/$pid/environ (stealth backdoor indicator!)"
+                    else
+                        local risky_vars custom_vars
+                        risky_vars="$(echo "$env_dump" | grep -E '^(PYTHON|LD_|BASH_ENV|PROMPT_COMMAND|HISTFILE|HTTP_PROXY|HTTPS_PROXY)' || true)"
+                        custom_vars="$(echo "$env_dump" | grep -Ev "$benign_env" | grep -v '^$' || true)"
+                        [[ -n "$risky_vars" ]] && echo "$risky_vars" | sed 's/^/    [HIGH-RISK ENV] /'
+                        if [[ -n "$custom_vars" ]]; then
+                            echo "    [CUSTOM / BACKDOOR ENV VARS]:"
+                            echo "$custom_vars" | sed 's/^/      -> /'
+                        else
+                            echo "    (No unusual custom environment variables in process)"
+                        fi
+                    fi
+                fi
+            fi
+        done
+        [[ "$py_proc_count" -eq 0 ]] && echo "(No active Python processes detected)"
+
+        echo -e "\n--- [2] PYTHON STARTUP HOOKS (.pth, sitecustomize.py, usercustomize.py) ---"
+        local hook_found=0
+        while IFS= read -r pth; do
+            if grep -qE '^\s*import\s+' "$pth" 2>/dev/null; then
+                local owner
+                owner="$(dpkg -S "$pth" 2>/dev/null || echo 'UNPACKAGED - HIGH RISK!')"
+                echo "  [PTH EXEC HOOK] $pth  (Owner: $owner)"
+                grep -nE '^\s*import\s+' "$pth" | sed 's/^/    /'
+                hook_found=$((hook_found + 1))
+            fi
+        done < <(find /usr/lib /usr/local/lib /home /root /opt -type f -name "*.pth" 2>/dev/null)
+
+        while IFS= read -r cust; do
+            local owner
+            owner="$(dpkg -S "$cust" 2>/dev/null || echo 'UNPACKAGED - HIGH RISK!')"
+            echo "  [CUSTOMIZE HOOK] $cust  (Owner: $owner)"
+            if grep -qE "$py_sig|$py_env_sig" "$cust" 2>/dev/null; then
+                echo "    [SUSPICIOUS CODE / ENV IN HOOK]:"
+                grep -nE "$py_sig|$py_env_sig" "$cust" | head -n 15 | sed 's/^/      /'
+            fi
+            hook_found=$((hook_found + 1))
+        done < <(find /usr/lib /usr/local/lib /home /root /opt -type f \( -name "sitecustomize.py" -o -name "usercustomize.py" \) 2>/dev/null)
+        [[ "$hook_found" -eq 0 ]] && echo "(No suspicious Python startup hooks detected)"
+
+        echo -e "\n--- [3] SUSPICIOUS PYTHON SCRIPTS ON DISK & ENV VARS THEY SET/READ ---"
+        local py_hits=0
+        while IFS= read -r pyf; do
+            [[ -f "$pyf" ]] || continue
+            # Skip known distro/package paths inside /usr/lib unless unpackaged
+            if grep -qE "$py_sig" "$pyf" 2>/dev/null; then
+                py_hits=$((py_hits + 1))
+                echo "  [SUSPICIOUS PYTHON] $pyf"
+                grep -nE "$py_sig" "$pyf" 2>/dev/null | head -n 8 | sed 's/^/    [CODE] /'
+                local env_lines
+                env_lines="$(grep -nE "$py_env_sig" "$pyf" 2>/dev/null | head -n 12 || true)"
+                if [[ -n "$env_lines" ]]; then
+                    echo "    [ENV VARS SET/USED BY SCRIPT]:"
+                    echo "$env_lines" | sed 's/^/      /'
+                fi
+            fi
+        done < <(
+            {
+                find /home /tmp /var/tmp /dev/shm /opt /usr/local /var/www /etc /root \
+                    -maxdepth 5 -type f \( -iname "*.py" -o -iname "*.pyw" \) \
+                    ! -path "*/.cache/*" ! -path "*/.vscode/*" ! -path "*/node_modules/*" 2>/dev/null
+                # Also catch extensionless files with a python shebang in key locations
+                grep -rlE '^#!.*python' /home /tmp /var/tmp /dev/shm /opt /usr/local/bin /etc/cron* /etc/init.d /root 2>/dev/null
+            } | sort -u
+        )
+        [[ "$py_hits" -eq 0 ]] && echo "(No suspicious Python backdoor scripts found in user/temp/web/local paths)"
+
+        echo -e "\n--- [4] PERSISTENT PYTHON & BACKDOOR ENVIRONMENT VARIABLES IN SYSTEM/USER CONFIGS ---"
+        echo "--- /etc/environment ---"
+        cat /etc/environment 2>/dev/null || true
+        echo "--- Python / Loader / Shell Hijack Env Vars ---"
+        grep -rnE '^[^#]*(PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PYTHONINSPECT|PIP_EXTRA_INDEX_URL|LD_PRELOAD|LD_LIBRARY_PATH|BASH_ENV|PROMPT_COMMAND|HISTFILE=/dev/null)' \
+            /etc/environment /etc/profile /etc/profile.d/ /etc/bash.bashrc /etc/security/pam_env.conf \
+            /etc/systemd/system/ /etc/cron* /var/spool/cron/crontabs/ \
+            /root/.bashrc /root/.profile /home/*/.bashrc /home/*/.profile /home/*/.bash_profile /home/*/.zshrc /home/*/.pam_environment 2>/dev/null || echo "(None found)"
+
+        echo "--- Systemd Service Environment= / EnvironmentFile= Directives (/etc/systemd/system) ---"
+        grep -rnE '^\s*(Environment|EnvironmentFile)\s*=' /etc/systemd/system/ 2>/dev/null || echo "(None found)"
+
+        echo "--- Systemd Global Manager Environment (systemctl show-environment) ---"
+        systemctl show-environment 2>/dev/null | grep -Ev "$benign_env" || echo "(Clean)"
+
+        echo "--- Custom export Statements in User Dotfiles & /etc/profile.d ---"
+        grep -rnE '^\s*export\s+[A-Za-z_][A-Za-z0-9_]*=' \
+            /etc/profile.d/ /root/.bashrc /root/.profile /home/*/.bashrc /home/*/.profile /home/*/.bash_profile 2>/dev/null | \
+            grep -Ev '99-linux-security\.sh|TMOUT=|PATH=|LESSOPEN=|LC_|LANG=|GTK_|QT_|XDG_' || echo "(None found)"
+
+        echo -e "\n--- [5] CRON JOBS & SYSTEMD UNITS LAUNCHING PYTHON ---"
+        grep -rnE 'python[0-9.]*\b' /etc/crontab /etc/cron* /var/spool/cron/crontabs/ /etc/systemd/system/ /etc/rc.local 2>/dev/null || echo "(None found)"
+
+    } | tee "$PY_HUNTER_LOG"
+
+    log_ok "Python backdoor & environment variable report saved to $PY_HUNTER_LOG"
+}
+
+mod_python_backdoor_hunter() {
+    scan_python_backdoors_and_env
+
+    if confirm "Launch Interactive Python Backdoor & Environment Variable Neutralizer?"; then
+        while true; do
+            echo -e "\n${RED}--- Python Backdoor & Env Var Neutralizer ---${NC}"
+            echo "  1) Inspect & delete a Python backdoor script or startup hook (.py/.pth + __pycache__)"
+            echo "  2) Dump full /proc/<pid>/environ to /root/ (for forensics) & kill Python PID"
+            echo "  3) Search & remove an injected Environment Variable across system/user configs"
+            echo "  4) Unset a global systemd environment variable (systemctl unset-environment)"
+            echo "  5) Inspect live /proc/<pid>/environ of ANY PID"
+            echo "  B) Back to Main Menu"
+            read -r -p "Select action: " pchoice
+
+            case "${pchoice^^}" in
+                1)
+                    read -r -p "Full path to suspicious .py / .pth / hook file: " pyfile
+                    if [[ -f "$pyfile" ]]; then
+                        echo -e "${YELLOW}=== Contents of $pyfile ===${NC}"
+                        head -n 60 "$pyfile"
+                        if confirm "Back up to $BACKUP_DIR and DELETE '$pyfile' (+ matching .pyc in __pycache__)?"; then
+                            ensure_backup_dir
+                            cp -a "$pyfile" "${BACKUP_DIR}/$(basename "$pyfile")_${TIMESTAMP}.bak" 2>/dev/null || true
+                            local pdir pbase
+                            pdir="$(dirname "$pyfile")"
+                            pbase="$(basename "$pyfile" .py)"
+                            rm -f "$pyfile" "${pdir}/__pycache__/${pbase}"*.pyc 2>/dev/null || true
+                            log_ok "Deleted $pyfile (and cached bytecode if present)."
+                        fi
+                    else
+                        log_err "File not found."
+                    fi
+                    ;;
+                2)
+                    read -r -p "Enter suspicious Python PID: " ppid
+                    if [[ "$ppid" =~ ^[0-9]+$ && -d "/proc/$ppid" ]]; then
+                        local env_save="/root/pid_${ppid}_environ_${TIMESTAMP}.txt"
+                        echo "  CMD : $(tr '\0' ' ' < "/proc/$ppid/cmdline" 2>/dev/null)"
+                        echo "  EXE : $(readlink -f "/proc/$ppid/exe" 2>/dev/null || echo 'unknown')"
+                        if [[ -r "/proc/$ppid/environ" ]]; then
+                            tr '\0' '\n' < "/proc/$ppid/environ" | tee "$env_save"
+                            log_ok "Saved full environment of PID $ppid to $env_save"
+                        fi
+                        if confirm "Kill PID $ppid (kill -9)?"; then
+                            kill -9 "$ppid" 2>/dev/null || true
+                            log_ok "Killed PID $ppid."
+                        fi
+                    else
+                        log_err "PID not found."
+                    fi
+                    ;;
+                3)
+                    read -r -p "Exact environment variable name to find & strip (e.g., PYTHONSTARTUP, BACKDOOR_KEY): " envname
+                    if [[ "$envname" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                        mapfile -t env_hits < <(grep -rlE "^\s*(export\s+)?${envname}=" \
+                            /etc/environment /etc/profile /etc/profile.d/ /etc/bash.bashrc /etc/security/pam_env.conf \
+                            /root/.bashrc /root/.profile /home/*/.bashrc /home/*/.profile /home/*/.bash_profile /home/*/.zshrc /home/*/.pam_environment 2>/dev/null || true)
+                        if [[ ${#env_hits[@]} -eq 0 ]]; then
+                            log_warn "No persistent assignment found for '$envname=' in standard env files."
+                        else
+                            echo -e "${YELLOW}Matches found:${NC}"
+                            grep -rnE "^\s*(export\s+)?${envname}=" "${env_hits[@]}" 2>/dev/null || true
+                            if confirm "Back up and comment out/remove '${envname}=' from all listed files?"; then
+                                ensure_backup_dir
+                                for ef in "${env_hits[@]}"; do
+                                    cp -a "$ef" "${BACKUP_DIR}/$(echo "$ef" | tr '/' '_')_${TIMESTAMP}.bak" 2>/dev/null || true
+                                    sed -i -E "s|^(\s*(export\s+)?${envname}=.*)|# [neutralized by linux.sh] \1|" "$ef"
+                                    log_ok "Neutralized ${envname} in $ef"
+                                done
+                                unset "$envname" 2>/dev/null || true
+                                systemctl unset-environment "$envname" 2>/dev/null || true
+                            fi
+                        fi
+                    else
+                        log_err "Invalid variable name."
+                    fi
+                    ;;
+                4)
+                    systemctl show-environment 2>/dev/null || true
+                    read -r -p "Variable name to unset from systemd manager (or Enter to cancel): " svar
+                    if [[ "$svar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                        systemctl unset-environment "$svar" && log_ok "Unset '$svar' from systemd environment."
+                    fi
+                    ;;
+                5)
+                    read -r -p "Enter PID to inspect /proc/<pid>/environ: " anypid
+                    if [[ "$anypid" =~ ^[0-9]+$ && -r "/proc/$anypid/environ" ]]; then
+                        echo -e "${YELLOW}=== /proc/$anypid/environ ===${NC}"
+                        tr '\0' '\n' < "/proc/$anypid/environ" | sort
+                    else
+                        log_err "PID not found or environ unreadable."
+                    fi
+                    ;;
+                B) break ;;
+                *) log_warn "Invalid selection." ;;
+            esac
+        done
+    fi
+}
+
+# ==============================================================================
+# MODULE 13: Backdoor, SUID, Container, Port Killer & Interactive Neutralizer
 # ==============================================================================
 mod_backdoor_hunter() {
     log_info "Running deep backdoor, SUID, container, autostart & persistence hunt (-> $HUNTER_LOG)..."
@@ -1816,15 +2031,19 @@ mod_backdoor_hunter() {
 
     log_ok "Backdoor hunt complete. Full results saved to $HUNTER_LOG"
 
+    # Also run Python Backdoor & Environment Variable scan automatically
+    scan_python_backdoors_and_env
+
     if confirm "Launch Interactive Backdoor Neutralizer to fix findings right now?"; then
         while true; do
             echo -e "\n${RED}--- Interactive Backdoor Neutralizer ---${NC}"
             echo "  1) Strip SUID bit (chmod ug-s) or capabilities (setcap -r) from a binary"
-            echo "  2) Inspect PID (/proc/<pid>/exe), kill process & optionally delete binary"
+            echo "  2) Inspect PID (/proc/<pid>/exe + environ), kill process & optionally delete binary"
             echo "  3) Live Listening Port Killer (inspect ss -tulnp & stop/kill rogue ports)"
             echo "  4) Disable & delete a rogue custom systemd unit (/etc/systemd/system/...)"
             echo "  5) Inspect & wipe a user's SSH authorized_keys file"
             echo "  6) Clear a user's crontab (crontab -r -u <user>)"
+            echo "  7) Open Python Backdoor & Env Var Neutralizer"
             echo "  B) Back to Main Menu"
             read -r -p "Select neutralizer action: " nchoice
 
@@ -1849,6 +2068,9 @@ mod_backdoor_hunter() {
                         exe_path="$(readlink -f "/proc/$spid/exe" 2>/dev/null || echo 'unknown')"
                         echo "  CMD : $(tr '\0' ' ' < "/proc/$spid/cmdline" 2>/dev/null)"
                         echo "  EXE : $exe_path"
+                        if [[ -r "/proc/$spid/environ" ]] && confirm "Print /proc/$spid/environ before killing?"; then
+                            tr '\0' '\n' < "/proc/$spid/environ" | sort
+                        fi
                         if confirm "Kill PID $spid (kill -9)?"; then
                             kill -9 "$spid" 2>/dev/null || true
                             log_ok "Killed PID $spid."
@@ -1918,8 +2140,9 @@ mod_backdoor_hunter() {
                         log_err "User not found."
                     fi
                     ;;
-                B) break ;;
-                *) log_warn "Invalid selection." ;;
+                7)  mod_python_backdoor_hunter ;;
+                B)  break ;;
+                *)  log_warn "Invalid selection." ;;
             esac
         done
     fi
@@ -1958,7 +2181,6 @@ mod_security_tools() {
             fi
         done
 
-        # Also inject user.js into existing Firefox profiles (classic + Snap) for profile-parsing scoring checks
         local ff_userjs='// Hardened by linux.sh
 user_pref("dom.disable_open_during_load", true);
 user_pref("browser.safebrowsing.malware.enabled", true);
@@ -2006,7 +2228,7 @@ user_pref("dom.security.https_only_mode", true);
 }
 
 # ==============================================================================
-# MODULE 15: Persistence Respawn Watchdog (Snapshot & Diff)
+# MODULE 15: Persistence Respawn Watchdog (Snapshot & Diff incl. Python + Env)
 # ==============================================================================
 mod_watchdog() {
     capture_state() {
@@ -2019,6 +2241,11 @@ mod_watchdog() {
         systemctl list-unit-files --type=service --state=enabled --no-pager | sort > "$dir/services.txt"
         find /etc/systemd/system -maxdepth 2 -type f \( -name "*.service" -o -name "*.timer" \) 2>/dev/null | sort > "$dir/custom_units.txt"
         {
+            cat /etc/environment 2>/dev/null || true
+            systemctl show-environment 2>/dev/null || true
+        } | sort > "$dir/environment.txt"
+        ps -eo user,args --no-headers | grep -i "python" | grep -v grep | sort > "$dir/python_procs.txt" || true
+        {
             cat /etc/crontab 2>/dev/null || true
             ls -1 /etc/cron.d /etc/cron.hourly /etc/cron.daily 2>/dev/null || true
             for u in $(cut -f1 -d: /etc/passwd); do
@@ -2029,7 +2256,7 @@ mod_watchdog() {
 
     echo -e "\n${CYAN}--- Persistence Respawn Watchdog ---${NC}"
     echo "  1) Take / Reset Clean Baseline Snapshot (Run right after hardening)"
-    echo "  2) Run Diff Check against Baseline (Catch respawning backdoors!)"
+    echo "  2) Run Diff Check against Baseline (Catch respawning backdoors & env drift!)"
     echo "  B) Back to Main Menu"
     read -r -p "Select watchdog action: " wchoice
 
@@ -2049,7 +2276,7 @@ mod_watchdog() {
             log_info "Comparing current system state against baseline ($(cat "$WATCHDOG_DIR/timestamp.txt"))..."
 
             local changes=0
-            for item in passwd.txt priv_groups.txt ports.txt services.txt custom_units.txt crons.txt; do
+            for item in passwd.txt priv_groups.txt ports.txt services.txt custom_units.txt crons.txt environment.txt python_procs.txt; do
                 if ! diff -u "$WATCHDOG_DIR/$item" "$cur_dir/$item" >/dev/null 2>&1; then
                     echo -e "\n${RED}[ALERT] Drift detected in $item:${NC}"
                     diff -u "$WATCHDOG_DIR/$item" "$cur_dir/$item" || true
@@ -2059,7 +2286,7 @@ mod_watchdog() {
             rm -rf "$cur_dir"
 
             if [[ "$changes" -eq 0 ]]; then
-                log_ok "No persistence drift detected! Users, sudoers, ports, services, and crons match baseline."
+                log_ok "No persistence drift detected! Users, sudoers, ports, services, crons, env, and Python procs match baseline."
             else
                 log_warn "$changes area(s) changed since baseline! Investigate immediately for respawning scripts."
             fi
@@ -2069,7 +2296,7 @@ mod_watchdog() {
 }
 
 # ==============================================================================
-# MODULE 16: 30-Point Score-Readiness Verification Dashboard
+# MODULE 16: Score-Readiness Verification Dashboard (PASS/FAIL)
 # ==============================================================================
 mod_verify_checklist() {
     echo -e "\n${CYAN}===========================================================${NC}"
@@ -2113,6 +2340,8 @@ mod_verify_checklist() {
     check "/etc/shadow permissions <= 640"                bash -c "[[ \$(stat -c '%a' /etc/shadow) -le 640 ]]"
     check "cron.allow exists & cron.deny removed"         bash -c "[[ -f /etc/cron.allow && ! -f /etc/cron.deny ]]"
     check "No /etc/ld.so.preload rootkit file"            bash -c "[[ ! -f /etc/ld.so.preload ]]"
+    check "No PYTHON*/LD_PRELOAD env hijacks in /etc"     bash -c "! grep -rnE '^[^#]*(PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|LD_PRELOAD)=' /etc/environment /etc/profile /etc/profile.d/ /etc/bash.bashrc 2>/dev/null"
+    check "No unpackaged Python .pth import hooks"        bash -c "bad=0; while IFS= read -r f; do grep -qE '^\s*import\s+' \"\$f\" 2>/dev/null && ! dpkg -S \"\$f\" >/dev/null 2>&1 && bad=1; done < <(find /usr/lib /usr/local/lib /home /root -type f -name '*.pth' 2>/dev/null); exit \$bad"
     check "auditd running"                                systemctl is-active --quiet auditd
     check "AppArmor running"                              systemctl is-active --quiet apparmor
     check "rsyslog running"                               systemctl is-active --quiet rsyslog
@@ -2138,14 +2367,12 @@ mod_fix_all_dashboard() {
     log_info "Running targeted auto-remediation for every failing dashboard check..."
     ensure_backup_dir
 
-    # 1. Firewall check
     if ! ufw status 2>/dev/null | grep -q 'Status: active'; then
         if confirm "UFW firewall is inactive. Configure and enable UFW now?"; then
             mod_firewall
         fi
     fi
 
-    # 2. Auto-updates config
     if ! grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
         apt-get install -y unattended-upgrades >/dev/null 2>&1 || true
         cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
@@ -2158,7 +2385,6 @@ EOF
         log_ok "Enabled unattended-upgrades auto-update config."
     fi
 
-    # 3. Users: UID 0, empty passwords, root lock, login.defs
     fix_uid0_accounts
     fix_empty_passwords
     if ! passwd -S root | awk '{print $2}' | grep -qE '^L'; then
@@ -2167,14 +2393,12 @@ EOF
     fi
     apply_login_defs_and_aging
 
-    # 4. PAM check (prompted for safety)
     if ! grep -qE "pam_pwquality\.so.*minlen=12" /etc/pam.d/common-password 2>/dev/null || ! grep -q "pam_pwhistory.so" /etc/pam.d/common-password 2>/dev/null; then
         if confirm "PAM policy is incomplete. Run Module 6 (PAM Hardening) now?"; then
             mod_pam
         fi
     fi
 
-    # 5. Sudoers NOPASSWD & sudo logging
     fix_sudoers_nopasswd
     cat > /etc/sudoers.d/99-linux-logging <<'EOF'
 Defaults use_pty
@@ -2184,10 +2408,8 @@ EOF
     chmod 440 /etc/sudoers.d/99-linux-logging
     visudo -cf /etc/sudoers.d/99-linux-logging >/dev/null 2>&1 || rm -f /etc/sudoers.d/99-linux-logging
 
-    # 6. Override-proof sysctl
     apply_sysctl_hardening
 
-    # 7. /dev/shm noexec,nosuid,nodev
     if ! findmnt -n -o OPTIONS /dev/shm | grep -q 'noexec'; then
         cp -a /etc/fstab "${BACKUP_DIR}/fstab_pre_fixall" 2>/dev/null || true
         if grep -qE "^\s*[^#].*\s+/dev/shm\s+" /etc/fstab; then
@@ -2199,7 +2421,6 @@ EOF
         log_ok "Remounted /dev/shm with nodev,nosuid,noexec."
     fi
 
-    # 8. GRUB disabled security flags
     if [[ -f /etc/default/grub ]] && grep -qE "(apparmor=0|nokaslr|mitigations=off)" /etc/default/grub; then
         cp -a /etc/default/grub "${BACKUP_DIR}/grub_pre_fixall"
         sed -i -E 's/\b(apparmor=0|nokaslr|mitigations=off)\b//g' /etc/default/grub
@@ -2207,7 +2428,12 @@ EOF
         log_ok "Cleaned insecure kernel flags in /etc/default/grub."
     fi
 
-    # 9. Critical permissions, cron, and display managers
+    # Check for PYTHON*/LD_PRELOAD hijacks in /etc
+    if grep -rnE '^[^#]*(PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|LD_PRELOAD)=' /etc/environment /etc/profile /etc/profile.d/ /etc/bash.bashrc 2>/dev/null; then
+        log_err "Found suspicious PYTHON*/LD_PRELOAD env var hijack above! Launching Python Backdoor & Env Neutralizer..."
+        mod_python_backdoor_hunter
+    fi
+
     chown root:shadow /etc/shadow /etc/gshadow 2>/dev/null || true
     chmod 640 /etc/shadow /etc/gshadow 2>/dev/null || true
     rm -f /etc/cron.deny /etc/at.deny
@@ -2215,10 +2441,7 @@ EOF
     chmod 600 /etc/cron.allow /etc/at.allow
     harden_display_managers
 
-    # 10. Core security daemons
     setup_security_daemons
-
-    # 11. Re-verify dashboard
     mod_verify_checklist
 }
 
@@ -2238,6 +2461,7 @@ mod_rollback() {
     echo "  5) Restore /etc/hosts"
     echo "  6) Restore /etc/fstab"
     echo "  7) Restore /etc/default/grub (+ update-grub)"
+    echo "  8) Restore /etc/environment"
     echo "  B) Cancel"
     read -r -p "What to restore: " rchoice
 
@@ -2253,6 +2477,7 @@ mod_rollback() {
         5) [[ -f "$bdir/hosts" ]] && cp -a "$bdir/hosts" /etc/hosts && log_ok "Restored /etc/hosts" ;;
         6) [[ -f "$bdir/fstab" ]] && cp -a "$bdir/fstab" /etc/fstab && log_ok "Restored /etc/fstab" ;;
         7) [[ -f "$bdir/grub" ]] && cp -a "$bdir/grub" /etc/default/grub && update-grub && log_ok "Restored /etc/default/grub" ;;
+        8) [[ -f "$bdir/environment" ]] && cp -a "$bdir/environment" /etc/environment && log_ok "Restored /etc/environment" ;;
         *) log_info "Rollback cancelled." ;;
     esac
 }
@@ -2264,7 +2489,7 @@ show_banner
 
 while true; do
     echo -e "\n${CYAN}===========================================================${NC}"
-    echo -e "${CYAN}            Linux Hardening Toolkit (v6 - 75+ PT)          ${NC}"
+    echo -e "${CYAN}            Linux Hardening Toolkit (v7 - 75+ PT)          ${NC}"
     echo -e "${CYAN}===========================================================${NC}"
     echo "   1) Backup /etc & Deep System Audit (DO FIRST)"
     echo "   2) Forensics Helper (History, Mismatches, Strings, Logins)"
@@ -2279,12 +2504,13 @@ while true; do
     echo "  11) Prohibited Software, Manual Pkg Hunter & Services"
     echo "  12) Interactive Prohibited Media & Suspicious File Cleaner"
     echo "  13) Backdoor, SUID, Container, Port Killer & Neutralizer"
+    echo "   P) Python Backdoor & Environment Variable Hunter + Cleaner"
     echo "  14) Security Tools (Auditd, AppArmor, Fail2Ban, Browsers)"
     echo "  15) Persistence Respawn Watchdog (Snapshot & Diff)"
-    echo "  16) 30-Point Score-Readiness Dashboard (PASS/FAIL)"
+    echo "  16) Score-Readiness Verification Dashboard (PASS/FAIL)"
     echo "  17) Emergency Rollback Helper"
     echo "   F) Auto-Fix All Failing Dashboard Checks & Re-Verify"
-    echo "   A) Run Core Safe Hardening (1, 3, 4, 7, 8, 9, 13, Daemons, 16)"
+    echo "   A) Run Core Safe Hardening (1, 3, 4, 7, 8, 9, 13+P, Daemons, 16)"
     echo "   Q) Quit"
     echo -e "${CYAN}===========================================================${NC}"
     read -r -p "Select an option: " choice
@@ -2303,6 +2529,7 @@ while true; do
         11) mod_prohibited_cleanup ;;
         12) mod_media_cleaner ;;
         13) mod_backdoor_hunter ;;
+        P)  mod_python_backdoor_hunter ;;
         14) mod_security_tools ;;
         15) mod_watchdog ;;
         16) mod_verify_checklist ;;
@@ -2318,7 +2545,7 @@ while true; do
             mod_backdoor_hunter
             setup_security_daemons
             mod_verify_checklist
-            log_ok "Core hardening complete. Next: run Modules 5 (Users), 6 (PAM), 10 (Services), 11/12 (Cleanup), 14 (Browsers), then F & 15."
+            log_ok "Core hardening + Python backdoor hunt complete. Review $PY_HUNTER_LOG and run Modules 5, 6, 10, 11/12, 14, F, and 15."
             ;;
         Q)
             log_info "Exiting. Action log saved at $ACTION_LOG"
